@@ -27,6 +27,7 @@ else:  # pragma: no cover - direct root import
     )
 
 HOOK_PRIORITY = 300000
+POST_COMPANION_DEDUP_PRIORITY = 240000
 
 
 class HearVoicePlugin(Star):
@@ -50,11 +51,14 @@ class HearVoicePlugin(Star):
         logger.info(
             "[HearVoice] 插件已加载: "
             f"enable={self.cfg.enable_voice}, mode={self.cfg.output_mode}, "
+            f"thinking={self.cfg.thinking_effort}, "
             f"primary_engine={self.cfg.provider_engine}, "
             f"provider_id={self.cfg.provider_id or '<standalone>'}, "
             f"fallback={self.cfg.enable_fallback}/{self.cfg.fallback_engine}, "
             f"fallback_provider={self.cfg.fallback_provider_id or '<standalone>'}, "
             f"private={self.cfg.enable_private}, group={self.cfg.enable_group_voice}, "
+            f"skip_self_quoted={self.cfg.skip_self_quoted_voice}, "
+            f"cache={'✓' if self.cfg.enable_transcript_cache else '✗'}, "
             f"fail={self.cfg.on_stt_fail}, concurrency={self.cfg.stt_max_concurrency}, "
             f"ffmpeg={'✓' if self.pipeline.ffmpeg_path else '✗'}, "
             f"stt_adapter={'✓' if self._mounted_stt_provider else '✗'}"
@@ -70,6 +74,11 @@ class HearVoicePlugin(Star):
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """Stage 2: Inject temporary rich acoustic context and clean redundant audio attachments."""
         await self.pipeline.process_llm_request(event, req)
+
+    @filter.on_llm_request(priority=POST_COMPANION_DEDUP_PRIORITY)
+    async def on_llm_request_dedup(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
+        """Post-companion Stage 2 guard: strip duplicate multi-voice transcript temp blocks."""
+        await self.pipeline.dedupe_companion_multi_voice_parts(event, req)
 
     async def terminate(self) -> None:
         """Release HTTP transport, background cleanup loop, and optional STT provider mount."""

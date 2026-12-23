@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass
 import inspect
 import random
 import re
@@ -94,11 +96,26 @@ _EXTRA_STAGE2_PAYLOAD = "_hear_voice_stage2_payload"
 _FAIL_NOTIFY_PASS_TEXT = "⚠️ 语音识别失败，已放行后续插件处理。"
 
 _TEMP_INJECTION_HEADER = "[系统临时语音声学与上下文感知（仅本轮参考，非用户新指令）]"
+_COMPANION_DUP_PREFIX = "[语音消息转写："
+_PENDING_STAGE2_TTL_SEC = 30.0
+_PENDING_STAGE2_MAX_KEYS = 64
+_PENDING_STAGE2_MAX_PER_KEY = 4
 _AUDIO_ATTACHMENT_RE = re.compile(
     r"^\[(?:Audio Attachment(?:\s+in quoted message)?:\s*.*|Voice unavailable)\]$",
     re.IGNORECASE,
 )
 _COMMAND_FILTER_NAMES = frozenset({"CommandFilter", "CommandGroupFilter"})
+
+
+@dataclass
+class _PendingStage2Cue:
+    """Short-lived Stage 2 acoustic cue kept across debounce merges."""
+
+    cue_id: int
+    created_at: float
+    stage2_text: str
+    transcripts: tuple[str, ...]
+    plain_lines: tuple[str, ...]
 
 
 def _get_messages(event: Any) -> list[Any] | None:
@@ -313,6 +330,95 @@ class HearVoicePipeline:
         self._semaphore = asyncio.Semaphore(max(1, cfg.stt_max_concurrency))
         self._cleanup_task: asyncio.Task[Any] | None = None
         self._cleanup_bootstrapped = False
+        self._pending_stage2: OrderedDict[tuple[str, str], list[_PendingStage2Cue]] = OrderedDict()
+        self._next_cue_id = 0
+
+    def _stage2_session_key(self, event: Any) -> tuple[str, str]:
+        origin = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        sender_id = _get_sender_id(event)
+        return origin, sender_id
+
+    def _record_pending_stage2(
+        self,
+        event: Any,
+        *,
+        stage2_text: str,
+        transcripts: list[str],
+        plain_lines: list[str],
+    ) -> int:
+        self._next_cue_id += 1
+        cue_id = self._next_cue_id
+        if not stage2_text:
+            return cue_id
+        key = self._stage2_session_key(event)
+        if not key[0] and not key[1]:
+            return cue_id
+        now = time.monotonic()
+        bucket = [
+            cue
+            for cue in self._pending_stage2.get(key, [])
+            if (now - cue.created_at) <= _PENDING_STAGE2_TTL_SEC
+        ]
+        bucket.append(
+            _PendingStage2Cue(
+                cue_id=cue_id,
+                created_at=now,
+                stage2_text=stage2_text,
+                transcripts=tuple(t for t in transcripts if t),
+                plain_lines=tuple(p for p in plain_lines if p),
+            )
+        )
+        if len(bucket) > _PENDING_STAGE2_MAX_PER_KEY:
+            bucket = bucket[-_PENDING_STAGE2_MAX_PER_KEY:]
+        self._pending_stage2[key] = bucket
+        self._pending_stage2.move_to_end(key)
+        while len(self._pending_stage2) > _PENDING_STAGE2_MAX_KEYS:
+            self._pending_stage2.popitem(last=False)
+        return cue_id
+
+    def _consume_pending_stage2(
+        self,
+        event: Any,
+        req: Any,
+        *,
+        exclude_cue_id: int | None = None,
+    ) -> list[str]:
+        """Consume unconsumed debounced Stage 2 cues whose transcript appears in this turn."""
+        key = self._stage2_session_key(event)
+        bucket = self._pending_stage2.get(key)
+        if not bucket:
+            return []
+
+        now = time.monotonic()
+        prompt_haystack = "\n".join(
+            part
+            for part in (
+                str(getattr(req, "prompt", "") or ""),
+                str(getattr(event, "message_str", "") or ""),
+            )
+            if part
+        )
+
+        matched_texts: list[str] = []
+        remaining: list[_PendingStage2Cue] = []
+        for cue in bucket:
+            if (now - cue.created_at) > _PENDING_STAGE2_TTL_SEC:
+                continue
+            if exclude_cue_id is not None and cue.cue_id == exclude_cue_id:
+                continue
+            if prompt_haystack and (
+                any(line in prompt_haystack for line in cue.plain_lines)
+                or any(tr in prompt_haystack for tr in cue.transcripts)
+            ):
+                matched_texts.append(cue.stage2_text)
+            else:
+                remaining.append(cue)
+
+        if remaining:
+            self._pending_stage2[key] = remaining
+        else:
+            self._pending_stage2.pop(key, None)
+        return matched_texts
 
     def _debug(self, msg: str) -> None:
         if self.cfg.debug_mode:
@@ -355,6 +461,7 @@ class HearVoicePipeline:
             except Exception:
                 pass
         self._cleanup_task = None
+        self._pending_stage2.clear()
         if self.cfg.enable_temp_cleanup and self.cfg.temp_cleanup_on_terminate:
             await asyncio.to_thread(cleanup_temp_files, older_than_sec=0)
         await self.engine.close()
@@ -640,6 +747,27 @@ class HearVoicePipeline:
             if not allowed:
                 return
 
+            self_id = _get_self_id(event)
+            if self.cfg.skip_self_quoted_voice and self_id:
+                filtered_voices: list[VoiceSource] = []
+                skipped_self_quoted = 0
+                for voice in voices:
+                    if (
+                        voice.source_kind == "quoted"
+                        and voice.reply_sender_id
+                        and voice.reply_sender_id == self_id
+                    ):
+                        skipped_self_quoted += 1
+                        continue
+                    filtered_voices.append(voice)
+                if skipped_self_quoted:
+                    self._debug(
+                        f"跳过 {skipped_self_quoted} 条引用机器人自身发出的语音 (self_id={self_id})"
+                    )
+                voices = filtered_voices
+                if not voices:
+                    return
+
             started_at = time.monotonic()
             primary_ep, fallback_ep = await self.engine.resolve_endpoints()
             if primary_ep is None and fallback_ep is None:
@@ -664,17 +792,39 @@ class HearVoicePipeline:
                 )
                 if k
             )
-            completed: list[tuple[VoiceSource, TranscriptionResult]] = []
-            for voice in voices:
-                res, status = await self._transcribe_one_voice(
-                    event,
-                    voice,
-                    user_text=user_text,
-                    primary=primary_ep,
-                    fallback=fallback_ep,
+            if len(voices) == 1:
+                batch_results = [
+                    await self._transcribe_one_voice(
+                        event,
+                        voices[0],
+                        user_text=user_text,
+                        primary=primary_ep,
+                        fallback=fallback_ep,
+                    )
+                ]
+            else:
+                batch_results = list(
+                    await asyncio.gather(
+                        *(
+                            self._transcribe_one_voice(
+                                event,
+                                voice,
+                                user_text=user_text,
+                                primary=primary_ep,
+                                fallback=fallback_ep,
+                            )
+                            for voice in voices
+                        )
+                    )
                 )
+
+            completed: list[tuple[VoiceSource, TranscriptionResult]] = []
+            cache_hits = 0
+            for voice, (res, status) in zip(voices, batch_results):
                 if res is not None:
                     completed.append((voice, res))
+                    if status == "cache_hit" or res.status == "cache_hit":
+                        cache_hits += 1
                 else:
                     safe_status = sanitize_error_message(status, secrets=secrets)
                     logger.warning(f"[HearVoice] 语音 #{voice.index} 转写失败: {safe_status}")
@@ -686,7 +836,8 @@ class HearVoicePipeline:
                 return
 
             plain_lines = self._format_plain_lines(completed)
-            plain_transcript_only = "\n".join(res.transcript for _, res in completed).strip()
+            individual_transcripts = [res.transcript for _, res in completed]
+            plain_transcript_only = "\n".join(individual_transcripts).strip()
             raw_text_combined = "\n\n".join(
                 (
                     f"[语音 {idx}（{'引用' if v.source_kind == 'quoted' else '直发'}）]\n{res.raw_text}"
@@ -696,6 +847,12 @@ class HearVoicePipeline:
                 for idx, (v, res) in enumerate(completed, 1)
             ).strip()
             stage2_text = self._build_stage2_context_text(event, completed, is_group=is_group)
+            cue_id = self._record_pending_stage2(
+                event,
+                stage2_text=stage2_text,
+                transcripts=individual_transcripts,
+                plain_lines=plain_lines,
+            )
 
             engines_ordered: list[str] = []
             for _, res in completed:
@@ -732,6 +889,8 @@ class HearVoicePipeline:
                     "stage2_text": stage2_text,
                     "plain_prompt": "\n".join(plain_lines),
                     "transcript": plain_transcript_only,
+                    "transcripts": individual_transcripts,
+                    "cue_id": cue_id,
                 },
             )
 
@@ -785,6 +944,7 @@ class HearVoicePipeline:
                 "[HearVoice] 语音转写完成 "
                 f"engine={engine_used_str or 'unknown'} "
                 f"fallback={'true' if fallback_used else 'false'} "
+                f"cache_hits={cache_hits} "
                 f"source={source_str} "
                 f"count={len(completed)} "
                 f"chars={len(plain_transcript_only)} "
@@ -797,6 +957,7 @@ class HearVoicePipeline:
             logger.error(f"[HearVoice] 阶段 1 处理异常: {type(exc).__name__}: {exc}")
 
     def _clean_req_audio_attachments(self, req: Any) -> bool:
+        """Clean ONLY current-turn audio placeholders; never mutate historical ``req.contexts``."""
         cleaned = False
 
         if hasattr(req, "audio_urls"):
@@ -820,37 +981,23 @@ class HearVoicePipeline:
             if len(kept_parts) != len(extra_parts):
                 extra_parts[:] = kept_parts
 
-        contexts = getattr(req, "contexts", None)
-        if isinstance(contexts, list):
-            for msg in contexts:
-                if not isinstance(msg, dict):
-                    continue
-                content = msg.get("content")
-                if isinstance(content, str) and _is_redundant_audio_text(content):
-                    msg["content"] = "[语音消息]"
-                    cleaned = True
-                elif isinstance(content, list):
-                    new_content = []
-                    msg_changed = False
-                    for item in content:
-                        if not isinstance(item, dict):
-                            new_content.append(item)
-                            continue
-                        itype = str(item.get("type", "") or "").lower()
-                        itext = str(item.get("text", "") or "")
-                        if itype in ("audio_url", "input_audio"):
-                            msg_changed = True
-                            cleaned = True
-                            continue
-                        if itype == "text" and _is_redundant_audio_text(itext):
-                            msg_changed = True
-                            cleaned = True
-                            continue
-                        new_content.append(item)
-                    if msg_changed:
-                        msg["content"] = new_content or [{"type": "text", "text": "[语音消息]"}]
-
         return cleaned
+
+    def _inject_stage2_temp_part(self, req: Any, stage2_text: str) -> bool:
+        """Inject temporary Stage 2 acoustic context strictly into ``extra_user_content_parts``."""
+        if not self.cfg.inject_rich_context_on_llm_request or not stage2_text:
+            return False
+        extra_parts = getattr(req, "extra_user_content_parts", None)
+        if not isinstance(extra_parts, list):
+            # Never mutate historical req.contexts (protects prompt KV-Cache prefix).
+            return False
+        extra_parts[:] = [
+            p
+            for p in extra_parts
+            if not _part_type_and_text(p)[1].startswith(_TEMP_INJECTION_HEADER)
+        ]
+        extra_parts.append(_make_temp_text_part(stage2_text))
+        return True
 
     async def process_llm_request(self, event: Any, req: Any) -> None:
         """Stage 2 handler (on_llm_request, priority=300000): clean raw audio & inject temp rich context."""
@@ -859,15 +1006,27 @@ class HearVoicePipeline:
         done = bool(_get_extra(event, EXTRA_HEAR_VOICE_DONE, False)) or bool(
             _get_extra(event, EXTRA_STT_DONE, False)
         )
-        if not done:
-            return
         status = _get_extra(event, EXTRA_HEAR_VOICE_STATUS, "") or _get_extra(
             event, EXTRA_STT_STATUS, ""
         )
+
+        if not done:
+            # Debounce recovery: if an earlier voice event from the same speaker/session
+            # was merged into this text event by private_companion, recover its Stage 2 cues.
+            debounced_cues = self._consume_pending_stage2(event, req)
+            if not debounced_cues:
+                return
+            if self.cfg.cleanup_audio_attachments:
+                self._clean_req_audio_attachments(req)
+            combined_debounced = "\n\n".join(debounced_cues).strip()
+            self._inject_stage2_temp_part(req, combined_debounced)
+            return
+
         if status != "ok":
             return
 
         payload = _get_extra(event, _EXTRA_STAGE2_PAYLOAD, None)
+        cue_id: int | None = None
         if not isinstance(payload, dict):
             stage2_text = str(
                 _get_extra(event, EXTRA_HEAR_VOICE_FORWARD_TEXT, "")
@@ -883,6 +1042,16 @@ class HearVoicePipeline:
         else:
             stage2_text = str(payload.get("stage2_text", "") or "").strip()
             plain_prompt = str(payload.get("plain_prompt", "") or "").strip()
+            raw_cue_id = payload.get("cue_id")
+            if isinstance(raw_cue_id, int):
+                cue_id = raw_cue_id
+
+        # Merge any earlier debounced voice cues from the same speaker/session whose transcript
+        # is also present in this merged turn, while popping this event's own pending cue entry.
+        earlier_cues = self._consume_pending_stage2(event, req, exclude_cue_id=cue_id)
+        if earlier_cues:
+            parts_to_join = [*earlier_cues, *([stage2_text] if stage2_text else [])]
+            stage2_text = "\n\n".join(p for p in parts_to_join if p).strip()
 
         if self.cfg.cleanup_audio_attachments:
             if self._clean_req_audio_attachments(req):
@@ -895,25 +1064,56 @@ class HearVoicePipeline:
             except Exception:
                 pass
 
-        if self.cfg.inject_rich_context_on_llm_request and stage2_text:
-            extra_parts = getattr(req, "extra_user_content_parts", None)
-            if isinstance(extra_parts, list):
-                extra_parts[:] = [
-                    p
-                    for p in extra_parts
-                    if not _part_type_and_text(p)[1].startswith(_TEMP_INJECTION_HEADER)
+        self._inject_stage2_temp_part(req, stage2_text)
+
+    async def dedupe_companion_multi_voice_parts(self, event: Any, req: Any) -> bool:
+        """Remove redundant companion ``[语音消息转写：A\\nB]`` temp part when multi-voice transcripts are already in ``req.prompt``."""
+        if not self.cfg.enable_voice:
+            return False
+        done = bool(_get_extra(event, EXTRA_HEAR_VOICE_DONE, False)) or bool(
+            _get_extra(event, EXTRA_STT_DONE, False)
+        )
+        if not done:
+            return False
+        status = _get_extra(event, EXTRA_HEAR_VOICE_STATUS, "") or _get_extra(
+            event, EXTRA_STT_STATUS, ""
+        )
+        if status != "ok":
+            return False
+
+        transcripts: list[str] = []
+        payload = _get_extra(event, _EXTRA_STAGE2_PAYLOAD, None)
+        if isinstance(payload, dict) and isinstance(payload.get("transcripts"), list):
+            transcripts = [str(t).strip() for t in payload["transcripts"] if str(t or "").strip()]
+        if not transcripts:
+            structured = _get_extra(event, EXTRA_COMPANION_TRANSCRIPTS, None)
+            if isinstance(structured, list):
+                transcripts = [
+                    str(item.get("transcript") or "").strip()
+                    for item in structured
+                    if isinstance(item, dict) and str(item.get("transcript") or "").strip()
                 ]
-                extra_parts.append(_make_temp_text_part(stage2_text))
-            else:
-                contexts = getattr(req, "contexts", None)
-                if isinstance(contexts, list):
-                    contexts[:] = [
-                        c
-                        for c in contexts
-                        if not (
-                            isinstance(c, dict)
-                            and isinstance(c.get("content"), str)
-                            and c["content"].startswith(_TEMP_INJECTION_HEADER)
-                        )
-                    ]
-                    contexts.append({"role": "user", "content": stage2_text, "_no_save": True})
+        if len(transcripts) < 2:
+            return False
+
+        prompt_str = str(getattr(req, "prompt", "") or "")
+        if not all(t in prompt_str for t in transcripts):
+            return False
+
+        extra_parts = getattr(req, "extra_user_content_parts", None)
+        if not isinstance(extra_parts, list) or not extra_parts:
+            return False
+
+        combined = "\n".join(transcripts).strip()
+        expected_dup = f"{_COMPANION_DUP_PREFIX}{combined}]"
+        kept: list[Any] = []
+        removed = False
+        for part in extra_parts:
+            ptype, ptext = _part_type_and_text(part)
+            if ptype == "text" and ptext.strip() == expected_dup:
+                removed = True
+                continue
+            kept.append(part)
+        if removed:
+            extra_parts[:] = kept
+        return removed

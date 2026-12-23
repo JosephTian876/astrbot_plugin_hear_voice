@@ -47,8 +47,15 @@ from .hook_pipeline import (
     HearVoicePipeline,
 )
 from .normalize import RichSTTResult, normalize_model_name, parse_rich_output
+from .transcript_cache import (
+    CachedTranscription,
+    TranscriptCache,
+    build_transcript_cache_key,
+    compute_audio_sha256,
+)
 
 __all__ = [
+    "CachedTranscription",
     "DeepSeekAsrClient",
     "EXTRA_COMPANION_TRANSCRIPTS",
     "EXTRA_HEAR_VOICE_AUDIO_CLEANED",
@@ -88,7 +95,10 @@ __all__ = [
     "OpenAIWhisperClient",
     "RichSTTResult",
     "SttEndpointSpec",
+    "TranscriptCache",
     "TranscriptionResult",
+    "build_transcript_cache_key",
+    "compute_audio_sha256",
     "normalize_deepseek_asr_url",
     "normalize_model_name",
     "parse_rich_output",
