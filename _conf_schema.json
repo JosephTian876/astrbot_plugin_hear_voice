@@ -28,7 +28,7 @@
     "type": "string",
     "default": "",
     "_special": "select_provider",
-    "hint": "从 AstrBot 已配置提供商中选择主语音通道（支持 Gemini 如 AlmoonsGemini-1，或 DeepSeek 如 deepseek/deepseek-flash）。选中后自动复用其地址、密钥、模型名与代理；留空则使用下方主通道独立配置。"
+    "hint": "从 AstrBot 已配置提供商中选择主语音通道（推荐选快速的免思考多模态模型以获得 1–3 秒极速体验；选择 deepseek/deepseek-flash 也会自动识别并走官方 /v1/tools/asr，无需另填密钥）。选中后自动复用其地址、密钥、模型名、自定义请求头与代理；留空则使用下方独立配置。"
   },
   "api_format": {
     "description": "主通道 Gemini 接口协议格式",
@@ -123,7 +123,7 @@
     "type": "string",
     "default": "",
     "_special": "select_provider",
-    "hint": "例如选择 deepseek/deepseek-flash 作为 DeepSeek 官方 ASR 回退，或选择备用 Gemini 提供商。留空且下方独立 Key 也为空时不启用回退。"
+    "hint": "推荐选择 deepseek/deepseek-flash（会自动走 DeepSeek 官方 /v1/tools/asr，无需填写独立密钥，实现跨厂商高可用热备），或选择备用 Gemini 提供商。留空且下方独立 Key 也为空时不启用回退。"
   },
   "fallback_api_format": {
     "description": "回退通道 Gemini 接口协议格式",
@@ -196,6 +196,26 @@
     ],
     "default": "rich",
     "hint": "双轨隔离设计：Gemini rich 模式下写入消息链 Plain 与记忆系统的也只有纯原话，6 项声学分析仅在阶段 2 临时注入当轮 LLM 请求。若本轮最终由 DeepSeek ASR 或 OpenAI Whisper 等纯转写引擎完成，将自动仅输出纯净原话，绝不编造 6 项模板。"
+  },
+  "thinking_effort": {
+    "description": "思考强度（Gemini / 推理模型）",
+    "type": "string",
+    "options": [
+      "follow",
+      "minimal",
+      "low",
+      "medium",
+      "high"
+    ],
+    "labels": [
+      "Follow / 跟随模型提供商设置（默认）",
+      "Minimal / 最低思考（最快响应）",
+      "Low / 轻度思考",
+      "Medium / 中度思考",
+      "High / 深度思考"
+    ],
+    "default": "follow",
+    "hint": "默认选择「跟随模型提供商设置（follow）」，透传你在 AstrBot 提供商中配置的思考设置，绝不强行降级你的模型。若希望语音转写更快、更省时，可按需手动设为 minimal（最低）或 low（轻度）：Gemini 原生接口自动下发对应 thinkingConfig，OpenAI 兼容接口自动下发 reasoning_effort。"
   },
   "enable_model_normalize": {
     "description": "启用模型名清洗",
@@ -284,6 +304,40 @@
     "type": "bool",
     "default": true,
     "hint": "开启后，当用户回复一条含语音的引用消息时一并转写该语音并标注来源。"
+  },
+  "skip_self_quoted_voice": {
+    "description": "跳过引用机器人自己发出的语音",
+    "type": "bool",
+    "default": true,
+    "hint": "默认开启：当群友或用户引用回复机器人自己刚发出的 TTS 语音时，直接跳过重复转写，避免浪费等待时间与模型费用（引用他人语音或直发语音不受影响）。"
+  },
+  "enable_transcript_cache": {
+    "description": "启用语音转写结果缓存（SHA-256 持久化）",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后按音频内容 SHA-256 哈希做内存 LRU + 本地 SQLite 持久化缓存。多名群友重复引用同一条语音或重启后再次引用时 0 毫秒瞬间命中，零额外 API 费用。"
+  },
+  "cache_ttl_sec": {
+    "description": "转写缓存有效期（秒）",
+    "type": "int",
+    "default": 86400,
+    "min": 0,
+    "max": 604800,
+    "hint": "缓存条目保留时长，默认 86400 秒（24 小时）；设为 0 表示关闭缓存。"
+  },
+  "cache_max_entries": {
+    "description": "转写缓存最大条数",
+    "type": "int",
+    "default": 256,
+    "min": 16,
+    "max": 4096,
+    "hint": "内存与 SQLite 最多保留的转写缓存条数（按最近使用自动淘汰），默认 256 条。"
+  },
+  "compress_wav_before_upload": {
+    "description": "上传前自动压缩大体积 WAV 语音",
+    "type": "bool",
+    "default": true,
+    "hint": "当检测到本机有 ffmpeg 且待上传给 Gemini/OpenAI 的语音为较大体积的未压缩 WAV 时，自动压缩为轻量 16kHz MP3 再做 Base64 上传，体积缩小约 12 倍以显著提速；DeepSeek ASR 仍保留无损 WAV 直传，ffmpeg 不可用时自动优雅回退原 WAV。"
   },
   "max_voice_count": {
     "description": "单条消息最多处理语音条数",

@@ -44,6 +44,7 @@ VALID_ENGINES = frozenset({"auto", "gemini", "deepseek_asr", "openai_whisper"})
 VALID_API_FORMATS = frozenset({"auto", "gemini_native", "openai_compat"})
 VALID_AUTH_MODES = frozenset({"auto", "x_goog_api_key", "bearer"})
 VALID_OUTPUT_MODES = frozenset({"simple", "rich"})
+VALID_THINKING_EFFORTS = frozenset({"follow", "minimal", "low", "medium", "high"})
 VALID_FAIL_POLICIES = frozenset({"pass", "block", "notify", "notify_pass"})
 
 _BEARER_TOKEN_RE = re.compile(r"(?i)(Bearer\s+)[^\s,;\"']+")
@@ -383,6 +384,7 @@ class HearVoiceConfig:
 
     # Output & normalization
     output_mode: str = "rich"
+    thinking_effort: str = "follow"
     enable_model_normalize: bool = False
     enable_transcript_clean: bool = True
     enable_text_normalize: bool = False
@@ -398,9 +400,17 @@ class HearVoiceConfig:
     user_whitelist: list[str] = field(default_factory=list)
     group_voice_reply_probability: float = 1.0
     handle_quoted_voice: bool = True
+    skip_self_quoted_voice: bool = True
     max_voice_count: int = 3
     skip_if_already_transcribed: bool = True
     skip_commands: bool = True
+
+    # Transcript cache & upload compression
+    enable_transcript_cache: bool = True
+    cache_ttl_sec: int = 86400
+    cache_max_entries: int = 256
+    cache_db_path: str = ""
+    compress_wav_before_upload: bool = True
 
     # Stage 2 & failure behavior
     attach_voice_marker: bool = True
@@ -505,6 +515,13 @@ class HearVoiceConfig:
             name="output_mode",
             notices=notices,
         )
+        thinking_effort = _coerce_enum(
+            src.get("thinking_effort", "follow"),
+            VALID_THINKING_EFFORTS,
+            "follow",
+            name="thinking_effort",
+            notices=notices,
+        )
         on_stt_fail = _coerce_enum(
             src.get("on_stt_fail", "pass"),
             VALID_FAIL_POLICIES,
@@ -552,6 +569,7 @@ class HearVoiceConfig:
             fallback_model=fallback_slot.model,
             fallback_proxy=fallback_slot.proxy,
             output_mode=output_mode,
+            thinking_effort=thinking_effort,
             enable_model_normalize=_coerce_bool(src.get("enable_model_normalize", False), False),
             enable_transcript_clean=_coerce_bool(src.get("enable_transcript_clean", True), True),
             enable_text_normalize=_coerce_bool(src.get("enable_text_normalize", False), False),
@@ -579,6 +597,7 @@ class HearVoiceConfig:
                 notices=notices,
             ),
             handle_quoted_voice=_coerce_bool(src.get("handle_quoted_voice", True), True),
+            skip_self_quoted_voice=_coerce_bool(src.get("skip_self_quoted_voice", True), True),
             max_voice_count=_coerce_int(
                 src.get("max_voice_count", 3),
                 3,
@@ -589,6 +608,27 @@ class HearVoiceConfig:
             ),
             skip_if_already_transcribed=_coerce_bool(src.get("skip_if_already_transcribed", True), True),
             skip_commands=_coerce_bool(src.get("skip_commands", True), True),
+            enable_transcript_cache=_coerce_bool(src.get("enable_transcript_cache", True), True),
+            cache_ttl_sec=_coerce_int(
+                src.get("cache_ttl_sec", 86400),
+                86400,
+                min_value=0,
+                max_value=604800,
+                name="cache_ttl_sec",
+                notices=notices,
+            ),
+            cache_max_entries=_coerce_int(
+                src.get("cache_max_entries", 256),
+                256,
+                min_value=16,
+                max_value=4096,
+                name="cache_max_entries",
+                notices=notices,
+            ),
+            cache_db_path=str(src.get("cache_db_path", "") or "").strip(),
+            compress_wav_before_upload=_coerce_bool(
+                src.get("compress_wav_before_upload", True), True
+            ),
             attach_voice_marker=_coerce_bool(src.get("attach_voice_marker", True), True),
             attach_speaker_meta=_coerce_bool(src.get("attach_speaker_meta", True), True),
             inject_rich_context_on_llm_request=_coerce_bool(
