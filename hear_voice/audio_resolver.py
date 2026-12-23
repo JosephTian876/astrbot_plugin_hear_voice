@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import io
 import ipaddress
 import os
@@ -32,11 +33,12 @@ except ImportError:  # pragma: no cover - standalone import fallback
 from .config import HearVoiceConfig, redact_url
 
 _ALLOWED_LOCAL_EXTS = frozenset(
-    {".mp3", ".wav", ".amr", ".silk", ".pcm", ".ogg", ".opus", ".aac", ".m4a", ".flac", ".bin"}
+    {".mp3", ".wav", ".amr", ".silk", ".slk", ".pcm", ".ogg", ".opus", ".aac", ".m4a", ".flac", ".bin"}
 )
 _TEMP_PREFIX = "hvstt_"
 _MAX_REDIRECT_HOPS = 3
 _SUBPROCESS_TIMEOUT_SEC = 30.0
+WAV_COMPRESS_MIN_BYTES = 64 * 1024
 
 DEEPSEEK_MAX_AUDIO_BYTES = 8 * 1024 * 1024
 DEEPSEEK_MAX_DURATION_SEC = 120.0
@@ -50,6 +52,8 @@ class VoiceSource:
     index: int
     component: Any
     source_kind: Literal["direct", "quoted"]
+    reply_sender_id: str = ""
+    reply_message_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -64,12 +68,20 @@ class ResolvedAudio:
     raw_bytes: bytes | None = None
     source_raw_bytes: bytes | None = None
     source_format: str = ""
+    content_sha256: str = ""
 
     def get_bytes(self) -> bytes:
         """Return raw audio bytes for this payload."""
         if self.raw_bytes is not None:
             return self.raw_bytes
         return base64.b64decode(self.base64_data)
+
+    def get_sha256(self) -> str:
+        """Return canonical SHA-256 hex digest of pre-compression audio bytes."""
+        if self.content_sha256:
+            return self.content_sha256
+        canonical = self.source_raw_bytes if self.source_raw_bytes is not None else self.get_bytes()
+        return hashlib.sha256(canonical).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -287,18 +299,29 @@ def is_safe_local_audio_path(path: str, cfg: HearVoiceConfig) -> bool:
                 continue
 
     ext = os.path.splitext(rp)[1].lower()
-    if ext not in _ALLOWED_LOCAL_EXTS:
+    in_allowed_dir = not cfg.strict_local_path_check
+    if not in_allowed_dir:
+        for base in cfg.local_audio_allowed_dirs:
+            try:
+                if os.path.commonpath([rp, base]) == base:
+                    in_allowed_dir = True
+                    break
+            except ValueError:
+                continue
+    if not in_allowed_dir:
         return False
 
-    if not cfg.strict_local_path_check:
+    if ext in _ALLOWED_LOCAL_EXTS:
         return True
-
-    for base in cfg.local_audio_allowed_dirs:
+    if ext == "":
+        # QQ/NapCat PTT files are sometimes stored as extensionless hash filenames:
+        # allow them only inside trusted directories when leading magic bytes confirm audio.
         try:
-            if os.path.commonpath([rp, base]) == base:
-                return True
-        except ValueError:
-            continue
+            with open(rp, "rb") as fh:
+                head = fh.read(32)
+            return detect_audio_format_bytes(head) != "unknown"
+        except OSError:
+            return False
     return False
 
 
@@ -346,13 +369,15 @@ def find_ffmpeg(custom_path: str = "") -> str:
 def detect_audio_format_bytes(data: bytes, suffix: str = "") -> str:
     """Identify audio container/codec format from leading magic bytes, falling back to suffix."""
     header = data[:32]
-    if b"SILK" in header:
+    if header.startswith(b"ID3"):
+        return "mp3"
+    if header.startswith((b"#!SILK", b"\x02#!SILK")) or b"#!SILK" in header[:16]:
         return "silk"
     if header.startswith(b"#!AMR"):
         return "amr"
     if len(header) >= 2 and header[0] == 0xFF and (header[1] & 0xF6) == 0xF0:
         return "aac"
-    if header.startswith(b"ID3") or (
+    if (
         len(header) >= 2
         and header[0] == 0xFF
         and (header[1] & 0xE0) == 0xE0
@@ -452,6 +477,17 @@ def _decode_silk_bytes_to_wav_sync(silk_bytes: bytes) -> bytes:
     return wav_buf.getvalue()
 
 
+def _cleanup_paths_sync(paths: tuple[str, ...]) -> None:
+    for fp in paths:
+        if not fp:
+            continue
+        try:
+            if os.path.exists(fp):
+                os.remove(fp)
+        except OSError:
+            pass
+
+
 async def _run_ffmpeg_transcode(
     ffmpeg_path: str,
     raw_bytes: bytes,
@@ -466,17 +502,18 @@ async def _run_ffmpeg_transcode(
         raise RuntimeError("ffmpeg is not available")
     effective_timeout = _SUBPROCESS_TIMEOUT_SEC if timeout_sec is None else timeout_sec
 
-    in_fd, in_path = tempfile.mkstemp(prefix=_TEMP_PREFIX + "in_", suffix=input_suffix or ".bin")
-    out_fd, out_path = tempfile.mkstemp(prefix=_TEMP_PREFIX + "out_", suffix=output_suffix)
-    os.close(in_fd)
-    os.close(out_fd)
-
-    def _write_in() -> None:
-        with open(in_path, "wb") as fh:
-            fh.write(raw_bytes)
-
-    proc: asyncio.subprocess.Process | None = None
+    in_path = ""
+    out_path = ""
     try:
+        in_fd, in_path = tempfile.mkstemp(prefix=_TEMP_PREFIX + "in_", suffix=input_suffix or ".bin")
+        os.close(in_fd)
+        out_fd, out_path = tempfile.mkstemp(prefix=_TEMP_PREFIX + "out_", suffix=output_suffix)
+        os.close(out_fd)
+
+        def _write_in() -> None:
+            with open(in_path, "wb") as fh:
+                fh.write(raw_bytes)
+
         await asyncio.to_thread(_write_in)
         kwargs: dict[str, Any] = {
             "stdout": asyncio.subprocess.PIPE,
@@ -520,12 +557,7 @@ async def _run_ffmpeg_transcode(
             raise RuntimeError(f"ffmpeg produced empty {output_suffix} output")
         return data
     finally:
-        for fp in (in_path, out_path):
-            try:
-                if os.path.exists(fp):
-                    os.remove(fp)
-            except OSError:
-                pass
+        await asyncio.to_thread(_cleanup_paths_sync, (in_path, out_path))
 
 
 async def _transcode_bytes_with_ffmpeg(
@@ -543,6 +575,128 @@ async def _transcode_bytes_with_ffmpeg(
         output_suffix=".mp3",
         output_args=("-c:a", "libmp3lame", "-ar", "16000", "-ac", "1", "-b:a", "64k"),
         timeout_sec=timeout_sec,
+    )
+
+
+async def compress_wav_for_llm_upload(
+    audio: ResolvedAudio,
+    *,
+    ffmpeg_path: str,
+    target_format: Literal["mp3", "ogg"] = "mp3",
+    min_size_bytes: int = WAV_COMPRESS_MIN_BYTES,
+    timeout_sec: float | None = None,
+) -> ResolvedAudio:
+    """Compress bulky uncompressed WAV to compact MP3 (or OGG/Opus) before Base64 upload.
+
+    Preserves ``source_raw_bytes`` and canonical ``content_sha256`` so fallback
+    engines (DeepSeek ASR) and HTTP 400 WAV retries keep lossless source bytes.
+    Falls back cleanly to the original ``audio`` if ffmpeg is absent or fails.
+    """
+    if not ffmpeg_path or (audio.audio_format or "").lower() != "wav":
+        return audio
+    wav_bytes = audio.get_bytes()
+    if len(wav_bytes) < min_size_bytes:
+        return audio
+
+    sha256 = audio.get_sha256()
+    source_raw = audio.source_raw_bytes if audio.source_raw_bytes is not None else wav_bytes
+    source_fmt = audio.source_format or "wav"
+
+    attempts: list[tuple[str, str, str, tuple[str, ...]]] = []
+    if target_format == "ogg":
+        attempts.append(
+            (
+                "ogg",
+                "audio/ogg",
+                ".ogg",
+                ("-c:a", "libopus", "-ar", "24000", "-ac", "1", "-b:a", "24k"),
+            )
+        )
+    attempts.append(
+        (
+            "mp3",
+            "audio/mpeg",
+            ".mp3",
+            ("-c:a", "libmp3lame", "-ar", "16000", "-ac", "1", "-b:a", "32k"),
+        )
+    )
+
+    for out_fmt, mime_type, out_suffix, out_args in attempts:
+        try:
+            compressed = await _run_ffmpeg_transcode(
+                ffmpeg_path,
+                wav_bytes,
+                input_suffix=".wav",
+                output_suffix=out_suffix,
+                output_args=out_args,
+                timeout_sec=timeout_sec,
+            )
+            if 0 < len(compressed) < len(wav_bytes):
+                b64 = await asyncio.to_thread(
+                    lambda data=compressed: base64.b64encode(data).decode("ascii")
+                )
+                return ResolvedAudio(
+                    base64_data=b64,
+                    mime_type=mime_type,
+                    audio_format=out_fmt,
+                    size_bytes=len(compressed),
+                    source_kind=audio.source_kind,
+                    raw_bytes=compressed,
+                    source_raw_bytes=source_raw,
+                    source_format=source_fmt,
+                    content_sha256=sha256,
+                )
+        except Exception as exc:
+            logger.warning(
+                f"[HearVoice] 上传前 WAV 压缩 ({out_fmt}) 失败，回退原格式: {type(exc).__name__}"
+            )
+            continue
+
+    return audio
+
+
+async def transcode_audio_for_openai_input_audio(
+    audio: ResolvedAudio,
+    *,
+    ffmpeg_path: str,
+    timeout_sec: float | None = None,
+) -> ResolvedAudio | None:
+    """Ensure audio uses ``wav`` or ``mp3`` for OpenAI ``/v1/chat/completions`` ``input_audio``."""
+    fmt = (audio.audio_format or "").strip().lower()
+    if fmt in ("wav", "mp3"):
+        return audio
+    if not ffmpeg_path:
+        return None
+    try:
+        src_bytes = audio.source_raw_bytes if audio.source_raw_bytes is not None else audio.get_bytes()
+    except Exception:
+        return None
+    if not src_bytes:
+        return None
+    src_fmt = audio.source_format or fmt or detect_audio_format_bytes(src_bytes)
+    in_suffix = f".{src_fmt}" if src_fmt and src_fmt != "unknown" else ".bin"
+    try:
+        mp3_bytes = await _transcode_bytes_with_ffmpeg(
+            ffmpeg_path,
+            src_bytes,
+            input_suffix=in_suffix,
+            timeout_sec=timeout_sec,
+        )
+    except Exception as exc:
+        logger.warning(f"[HearVoice] OpenAI input_audio 转码 MP3 失败 ({src_fmt}): {type(exc).__name__}")
+        return None
+
+    b64 = await asyncio.to_thread(lambda: base64.b64encode(mp3_bytes).decode("ascii"))
+    return ResolvedAudio(
+        base64_data=b64,
+        mime_type="audio/mpeg",
+        audio_format="mp3",
+        size_bytes=len(mp3_bytes),
+        source_kind=audio.source_kind,
+        raw_bytes=mp3_bytes,
+        source_raw_bytes=src_bytes,
+        source_format=src_fmt,
+        content_sha256=audio.get_sha256(),
     )
 
 
@@ -587,6 +741,7 @@ async def transcode_audio_to_wav_resolved(
         raw_bytes=wav_bytes,
         source_raw_bytes=audio.source_raw_bytes or src_bytes,
         source_format=audio.source_format or audio.audio_format,
+        content_sha256=audio.get_sha256(),
     )
 
 
@@ -877,7 +1032,6 @@ async def download_remote_audio_bytes(url: str, cfg: HearVoiceConfig) -> tuple[b
                 async with sess.get(
                     current_url,
                     allow_redirects=False,
-                    headers={"Host": host},
                 ) as resp:
                     if 300 <= resp.status < 400:
                         loc = resp.headers.get("Location", "").strip()
@@ -1101,7 +1255,7 @@ def _looks_like_filesystem_path(ref: str) -> bool:
     return len(ref) >= 2 and ref[1] == ":"
 
 
-async def _wait_for_local_path(path: str, wait_sec: int) -> bool:
+async def _wait_for_local_path(path: str, wait_sec: float) -> bool:
     if await asyncio.to_thread(os.path.exists, path):
         return True
     if wait_sec <= 0:
@@ -1131,37 +1285,48 @@ async def resolve_voice_audio(
         if ref.startswith(("base64://", "data:")):
             raw_bytes, suffix = await asyncio.to_thread(_decode_inline_base64_ref, ref, max_bytes)
             if raw_bytes:
-                return await encode_audio_bytes(
+                encoded = await encode_audio_bytes(
                     raw_bytes, suffix=suffix, cfg=cfg, ffmpeg_path=ffmpeg_path, source_kind=voice.source_kind
                 )
+                if encoded is not None:
+                    return encoded
 
     # 2. Existing local file paths / file:// URIs (including PreProcessStage WAVs)
+    wait_budget_remaining = max(0.0, float(cfg.voice_file_wait_sec))
     for ref in refs:
         if ref.startswith(("http://", "https://", "base64://", "data:")):
             continue
         candidate = _file_uri_to_local_path(ref) if ref.startswith("file://") else ref
         remapped = remap_local_path(candidate, cfg)
-        wait = cfg.voice_file_wait_sec if _looks_like_filesystem_path(ref) else 0
-        if await _wait_for_local_path(remapped, wait):
+        wait = wait_budget_remaining if _looks_like_filesystem_path(ref) else 0.0
+        t0 = time.monotonic()
+        exists = await _wait_for_local_path(remapped, wait)
+        if wait > 0:
+            wait_budget_remaining = max(0.0, wait_budget_remaining - (time.monotonic() - t0))
+        if exists:
             if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
                 raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
                 if raw_bytes and len(raw_bytes) <= max_bytes:
-                    return await encode_audio_bytes(
+                    encoded = await encode_audio_bytes(
                         raw_bytes,
                         suffix=os.path.splitext(remapped)[1],
                         cfg=cfg,
                         ffmpeg_path=ffmpeg_path,
                         source_kind=voice.source_kind,
                     )
+                    if encoded is not None:
+                        return encoded
 
     # 3. Remote HTTP(S) URLs (SSRF-guarded)
     for ref in refs:
         if ref.startswith(("http://", "https://")):
             raw_bytes, suffix = await download_remote_audio_bytes(ref, cfg)
             if raw_bytes:
-                return await encode_audio_bytes(
+                encoded = await encode_audio_bytes(
                     raw_bytes, suffix=suffix, cfg=cfg, ffmpeg_path=ffmpeg_path, source_kind=voice.source_kind
                 )
+                if encoded is not None:
+                    return encoded
 
     # 4. OneBot/NapCat get_record / get_file fallback
     raw_bytes, suffix = await _call_onebot_fallback(event, voice.component, cfg)
@@ -1236,6 +1401,14 @@ def extract_voice_sources(
                 break
             if _component_type_name(comp) != "Reply":
                 continue
+            reply_sender = ""
+            for attr in ("sender_id", "qq"):
+                val = getattr(comp, attr, None)
+                if val not in (None, "", 0, "0"):
+                    reply_sender = str(val).strip()
+                    if reply_sender:
+                        break
+            reply_msg_id = str(getattr(comp, "id", "") or "").strip()
             chain = getattr(comp, "chain", None)
             if isinstance(chain, (list, tuple)):
                 for qcomp in chain:
@@ -1246,7 +1419,13 @@ def extract_voice_sources(
                         if qcid not in seen_ids:
                             seen_ids.add(qcid)
                             found.append(
-                                VoiceSource(index=len(found), component=qcomp, source_kind="quoted")
+                                VoiceSource(
+                                    index=len(found),
+                                    component=qcomp,
+                                    source_kind="quoted",
+                                    reply_sender_id=reply_sender,
+                                    reply_message_id=reply_msg_id,
+                                )
                             )
     return found
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -13,15 +15,145 @@ if TYPE_CHECKING:
 
 __all__ = [
     "GeminiClient",
+    "apply_thinking_effort_payload",
     "build_gemini_generate_url",
+    "build_gemini_native_thinking_config",
     "build_openai_chat_url",
     "extract_empty_output_reason",
     "extract_gemini_parts_text",
     "extract_openai_message_text",
     "is_unsupported_audio_format_400",
+    "merge_endpoint_headers",
     "normalize_gemini_audio_mime",
     "sanitize_error_message",
 ]
+
+_GEMINI_25_THINKING_MODEL_RE = re.compile(
+    r"gemini-2\.5-(?:flash-lite|flash|pro)"
+    r"(?:-preview|-exp)?(?:-\d{2,3}|-\d{2}-\d{2,4})?$"
+)
+_GEMINI_NON_THINKING_GEN_RE = re.compile(r"gemini-(?:1\.0|1\.5|2\.0)\b")
+_GEMINI_3_MIN_LOW_PREFIXES = ("gemini-3.1-pro", "gemini-3.8-flash")
+_GEMINI_25_BUDGET_DEFAULT = {"minimal": 0, "low": 512, "medium": 2048, "high": 8192}
+_GEMINI_25_PRO_BUDGET = {"minimal": 128, "low": 1024, "medium": 4096, "high": 8192}
+
+
+def _canonical_gemini_model_id(model: str) -> str:
+    """Strip relay/vendor prefixes solely for Gemini family detection (never alters wire ID)."""
+    cleaned = (model or "").strip().lower()
+    if "/" in cleaned:
+        cleaned = cleaned.split("/")[-1].strip()
+    cleaned = re.sub(r"^(?:\[[^\]]+\]|［[^］]+］)\s*", "", cleaned).strip()
+    if cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/") :].strip()
+    match = re.search(r"gemini-\d[a-z0-9._-]*", cleaned)
+    return match.group(0) if match else cleaned
+
+
+def build_gemini_native_thinking_config(model: str, effort: str) -> dict[str, Any]:
+    """Map an explicit ``thinking_effort`` override into Gemini Native ``thinkingConfig``.
+
+    - Gemini 2.5 thinking families use ``thinkingBudget`` (pro requires >= 128).
+    - Gemini 3 / 4 families use ``thinkingLevel`` (clamping ``minimal`` -> ``LOW``
+      on models whose minimum supported level is ``LOW``).
+    - Non-thinking 1.x / 2.0 generations omit ``thinkingConfig`` to avoid 400 errors.
+    """
+    level = (effort or "").strip().lower()
+    if level not in ("minimal", "low", "medium", "high"):
+        return {}
+
+    canon = _canonical_gemini_model_id(model)
+    if _GEMINI_NON_THINKING_GEN_RE.search(canon):
+        return {}
+
+    if _GEMINI_25_THINKING_MODEL_RE.fullmatch(canon):
+        budgets = _GEMINI_25_PRO_BUDGET if "2.5-pro" in canon else _GEMINI_25_BUDGET_DEFAULT
+        return {"thinkingBudget": budgets[level]}
+
+    if canon.startswith("gemini-2.5-"):
+        # Non-thinking 2.5 variants (tts/image/computer-use) reject thinkingConfig.
+        return {}
+
+    if canon.startswith("gemini-4") or any(
+        canon == p or canon.startswith(f"{p}-") for p in _GEMINI_3_MIN_LOW_PREFIXES
+    ):
+        mapped = "LOW" if level == "minimal" else level.upper()
+        return {"thinkingLevel": mapped}
+
+    return {"thinkingLevel": level.upper()}
+
+
+def apply_thinking_effort_payload(
+    payload: dict[str, Any],
+    *,
+    thinking_effort: str,
+    endpoint: SttEndpointSpec,
+) -> dict[str, Any]:
+    """Apply user-configured ``thinking_effort`` or pass through provider config untouched."""
+    effort = (thinking_effort or "follow").strip().lower()
+    provider_cfg = dict(getattr(endpoint, "provider_thinking_config", ()) or ())
+
+    if endpoint.api_format == "openai_compat":
+        if effort == "follow":
+            prov_effort = str(provider_cfg.get("reasoning_effort") or "").strip()
+            if prov_effort:
+                payload["reasoning_effort"] = prov_effort
+            return payload
+        if effort in ("minimal", "low", "medium", "high"):
+            payload["reasoning_effort"] = effort
+        return payload
+
+    # Gemini native generateContent
+    thinking_cfg: dict[str, Any] = {}
+    if effort == "follow":
+        raw_tc_json = provider_cfg.get("thinking_config_json", "")
+        if raw_tc_json:
+            try:
+                loaded = json.loads(raw_tc_json)
+                if isinstance(loaded, dict) and loaded:
+                    thinking_cfg = loaded
+            except json.JSONDecodeError:
+                pass
+        elif "thinking_budget" in provider_cfg:
+            try:
+                thinking_cfg = {"thinkingBudget": int(provider_cfg["thinking_budget"])}
+            except (TypeError, ValueError):
+                pass
+        elif provider_cfg.get("reasoning_effort"):
+            prov_effort = str(provider_cfg["reasoning_effort"]).strip().lower()
+            if prov_effort in ("off", "none"):
+                prov_effort = "minimal"
+            if prov_effort in ("minimal", "low", "medium", "high", "xhigh"):
+                if prov_effort == "xhigh":
+                    thinking_cfg = {"thinkingLevel": "XHIGH"}
+                else:
+                    thinking_cfg = build_gemini_native_thinking_config(endpoint.model, prov_effort)
+    else:
+        thinking_cfg = build_gemini_native_thinking_config(endpoint.model, effort)
+
+    if thinking_cfg:
+        gen_cfg = dict(payload.get("generationConfig") or {})
+        gen_cfg["thinkingConfig"] = thinking_cfg
+        payload["generationConfig"] = gen_cfg
+    return payload
+
+
+def merge_endpoint_headers(
+    endpoint: SttEndpointSpec,
+    base_headers: dict[str, str],
+) -> dict[str, str]:
+    """Merge provider ``custom_headers`` while preserving client auth & Content-Type headers."""
+    custom = getattr(endpoint, "custom_headers", ()) or ()
+    merged: dict[str, str] = {}
+    reserved_lower = {k.lower() for k in base_headers}
+    for k, v in custom:
+        key = str(k or "").strip()
+        val = str(v or "").strip()
+        if not key or not val or key.lower() in reserved_lower:
+            continue
+        merged[key] = val
+    merged.update(base_headers)
+    return merged
 
 
 def normalize_gemini_audio_mime(mime_type: str, audio_format: str = "") -> str:
@@ -44,7 +176,7 @@ def normalize_gemini_audio_mime(mime_type: str, audio_format: str = "") -> str:
 
 
 def is_unsupported_audio_format_400(error_text: str) -> bool:
-    """Return True when a Gemini HTTP 400 error reports unsupported audio/attachment format."""
+    """Return True when a Gemini/OpenAI HTTP 400 error reports unsupported audio/attachment format."""
     low = (error_text or "").lower()
     if "http 400" not in low:
         return False
@@ -53,6 +185,9 @@ def is_unsupported_audio_format_400(error_text: str) -> bool:
         for kw in (
             "attachment format",
             "audio format",
+            "audio_format",
+            "input_audio",
+            "input_audio.format",
             "mime type",
             "mimetype",
             "mime_type",
@@ -61,6 +196,7 @@ def is_unsupported_audio_format_400(error_text: str) -> bool:
             "unable to decode",
             "invalid audio",
             "unsupported audio",
+            "unsupported format",
         )
     )
     has_reject_hint = any(
@@ -70,6 +206,9 @@ def is_unsupported_audio_format_400(error_text: str) -> bool:
             "unsupported",
             "invalid",
             "unable to decode",
+            "must be",
+            "only supports",
+            "expected",
         )
     )
     return has_format_hint and has_reject_hint
@@ -215,27 +354,29 @@ class GeminiClient:
 
     def _build_headers(self, endpoint: SttEndpointSpec) -> dict[str, str]:
         if endpoint.api_format == "openai_compat" or endpoint.auth_mode == "bearer":
-            return {
+            base = {
                 "Authorization": f"Bearer {endpoint.api_key}",
                 "Content-Type": "application/json",
             }
-        return {
-            "x-goog-api-key": endpoint.api_key,
-            "Content-Type": "application/json",
-        }
+        else:
+            base = {
+                "x-goog-api-key": endpoint.api_key,
+                "Content-Type": "application/json",
+            }
+        return merge_endpoint_headers(endpoint, base)
 
-    async def transcribe(
+    async def transcribe_with_error(
         self,
         audio: ResolvedAudio,
         *,
         instruction: str,
         endpoint: SttEndpointSpec,
-    ) -> str:
-        """Transcribe resolved audio via Gemini native or OpenAI-compat audio input."""
+    ) -> tuple[str, str]:
+        """Transcribe resolved audio and return ``(text, per_call_error)`` race-free."""
         headers = self._build_headers(endpoint)
         if endpoint.api_format == "openai_compat":
             url = build_openai_chat_url(endpoint.api_base)
-            payload = {
+            payload: dict[str, Any] = {
                 "model": endpoint.model,
                 "messages": [
                     {
@@ -253,11 +394,14 @@ class GeminiClient:
                     }
                 ],
             }
-            data = await self._transport.post_json(
+            apply_thinking_effort_payload(
+                payload, thinking_effort=self.cfg.thinking_effort, endpoint=endpoint
+            )
+            data, err = await self._transport.post_json_result(
                 url, headers=headers, payload=payload, endpoint=endpoint
             )
             if not data:
-                return ""
+                return "", err
             text = extract_openai_message_text(data)
         else:
             url = build_gemini_generate_url(endpoint.api_base, endpoint.model)
@@ -278,16 +422,33 @@ class GeminiClient:
                     }
                 ]
             }
-            data = await self._transport.post_json(
+            apply_thinking_effort_payload(
+                payload, thinking_effort=self.cfg.thinking_effort, endpoint=endpoint
+            )
+            data, err = await self._transport.post_json_result(
                 url, headers=headers, payload=payload, endpoint=endpoint
             )
             if not data:
-                return ""
+                return "", err
             text = extract_gemini_parts_text(data)
 
         if not text:
             reason = extract_empty_output_reason(data, endpoint.api_format)
-            self._transport.record_empty_output(endpoint, reason)
+            err = self._transport.record_empty_output(endpoint, reason)
+            return "", err
+        return text, ""
+
+    async def transcribe(
+        self,
+        audio: ResolvedAudio,
+        *,
+        instruction: str,
+        endpoint: SttEndpointSpec,
+    ) -> str:
+        """Transcribe resolved audio via Gemini native or OpenAI-compat audio input."""
+        text, _ = await self.transcribe_with_error(
+            audio, instruction=instruction, endpoint=endpoint
+        )
         return text
 
     async def normalize_transcript_with_model(
@@ -310,18 +471,24 @@ class GeminiClient:
 
         if endpoint.api_format == "openai_compat":
             url = build_openai_chat_url(endpoint.api_base)
-            payload = {
+            payload: dict[str, Any] = {
                 "model": endpoint.model,
                 "messages": [{"role": "user", "content": prompt}],
             }
-            data = await self._transport.post_json(
+            apply_thinking_effort_payload(
+                payload, thinking_effort=self.cfg.thinking_effort, endpoint=endpoint
+            )
+            data, _ = await self._transport.post_json_result(
                 url, headers=headers, payload=payload, endpoint=endpoint
             )
             normalized = extract_openai_message_text(data) if data else ""
         else:
             url = build_gemini_generate_url(endpoint.api_base, endpoint.model)
             payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
-            data = await self._transport.post_json(
+            apply_thinking_effort_payload(
+                payload, thinking_effort=self.cfg.thinking_effort, endpoint=endpoint
+            )
+            data, _ = await self._transport.post_json_result(
                 url, headers=headers, payload=payload, endpoint=endpoint
             )
             normalized = extract_gemini_parts_text(data) if data else ""

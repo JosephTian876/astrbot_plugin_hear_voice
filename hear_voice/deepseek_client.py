@@ -9,6 +9,7 @@ import aiohttp
 
 from .audio_resolver import ResolvedAudio, prepare_audio_for_deepseek
 from .config import DEFAULT_DEEPSEEK_ASR_URL, HearVoiceConfig
+from .gemini_client import merge_endpoint_headers
 
 if TYPE_CHECKING:
     from .engine import SttEndpointSpec, SttHttpTransport
@@ -71,25 +72,26 @@ class DeepSeekAsrClient:
     async def close(self) -> None:
         await self._transport.close()
 
-    async def transcribe(
+    async def transcribe_with_error(
         self,
         audio: ResolvedAudio,
         *,
         endpoint: SttEndpointSpec,
         ffmpeg_path: str = "",
-    ) -> str:
-        """Adapt audio to WAV/Ogg Opus <= 8 MiB & 120s and POST to DeepSeek ASR."""
+    ) -> tuple[str, str]:
+        """Adapt audio to WAV/Ogg Opus <= 8 MiB & 120s and POST to DeepSeek ASR race-free."""
         prepared, prep_err = await prepare_audio_for_deepseek(
             audio,
             ffmpeg_path=ffmpeg_path,
             timeout_sec=self.cfg.timeout_sec,
         )
         if prepared is None:
-            self._transport.last_error = f"audio_prepare: {prep_err or 'failed'}"
-            return ""
+            err = f"audio_prepare: {prep_err or 'failed'}"
+            self._transport.last_error = err
+            return "", err
 
         url = normalize_deepseek_asr_url(endpoint.api_base)
-        headers = {"Authorization": f"Bearer {endpoint.api_key}"}
+        headers = merge_endpoint_headers(endpoint, {"Authorization": f"Bearer {endpoint.api_key}"})
 
         def _build_form() -> aiohttp.FormData:
             form = aiohttp.FormData()
@@ -101,16 +103,30 @@ class DeepSeekAsrClient:
             )
             return form
 
-        data = await self._transport.post_multipart(
+        data, err = await self._transport.post_multipart_result(
             url,
             headers=headers,
             form_factory=_build_form,
             endpoint=endpoint,
         )
         if not data:
-            return ""
+            return "", err
 
         text = str(data.get("text") or "").strip()
         if not text:
-            self._transport.record_empty_output(endpoint, "empty_text")
+            err = self._transport.record_empty_output(endpoint, "empty_text")
+            return "", err
+        return text, ""
+
+    async def transcribe(
+        self,
+        audio: ResolvedAudio,
+        *,
+        endpoint: SttEndpointSpec,
+        ffmpeg_path: str = "",
+    ) -> str:
+        """Adapt audio to WAV/Ogg Opus <= 8 MiB & 120s and POST to DeepSeek ASR."""
+        text, _ = await self.transcribe_with_error(
+            audio, endpoint=endpoint, ffmpeg_path=ffmpeg_path
+        )
         return text

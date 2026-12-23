@@ -18,7 +18,12 @@ except ImportError:  # pragma: no cover - standalone import fallback
 
     logger = logging.getLogger("astrbot_plugin_hear_voice")
 
-from .audio_resolver import ResolvedAudio, transcode_audio_to_wav_resolved
+from .audio_resolver import (
+    ResolvedAudio,
+    compress_wav_for_llm_upload,
+    transcode_audio_for_openai_input_audio,
+    transcode_audio_to_wav_resolved,
+)
 from .config import (
     DEFAULT_MODEL,
     DEFAULT_OPENAI_WHISPER_URL,
@@ -29,7 +34,7 @@ from .config import (
     sanitize_error_message,
 )
 from .deepseek_client import DeepSeekAsrClient, normalize_deepseek_asr_url
-from .gemini_client import GeminiClient, is_unsupported_audio_format_400
+from .gemini_client import GeminiClient, is_unsupported_audio_format_400, merge_endpoint_headers
 from .normalize import (
     RichSTTResult,
     build_stt_instruction,
@@ -38,6 +43,11 @@ from .normalize import (
     is_provider_error_text,
     normalize_model_name,
     parse_rich_output,
+)
+from .transcript_cache import (
+    CachedTranscription,
+    TranscriptCache,
+    build_transcript_cache_key,
 )
 
 __all__ = [
@@ -142,6 +152,8 @@ class SttEndpointSpec:
     verify_ssl: bool = True
     source_desc: str = "standalone"
     text_normalize_endpoint: SttEndpointSpec | None = None
+    custom_headers: tuple[tuple[str, str], ...] = ()
+    provider_thinking_config: tuple[tuple[str, str], ...] = ()
 
     @property
     def is_pure_stt(self) -> bool:
@@ -255,6 +267,54 @@ async def _lookup_provider(context: Any, provider_id: str) -> tuple[Any | None, 
     return provider, combined
 
 
+def _extract_custom_headers(
+    provider_config: dict[str, Any],
+    provider: Any | None,
+) -> tuple[tuple[str, str], ...]:
+    """Extract normalized HTTP custom headers from AstrBot provider config/instance."""
+    merged: dict[str, str] = {}
+    for candidate in (
+        provider_config.get("custom_headers"),
+        getattr(provider, "custom_headers", None) if provider is not None else None,
+        getattr(provider, "request_headers", None) if provider is not None else None,
+    ):
+        if not isinstance(candidate, dict):
+            continue
+        for raw_k, raw_v in candidate.items():
+            key = str(raw_k or "").strip()
+            val = str(raw_v or "").strip()
+            if key and val:
+                merged[key] = val
+    return tuple(merged.items())
+
+
+def _extract_provider_thinking_config(
+    provider_config: dict[str, Any],
+) -> tuple[tuple[str, str], ...]:
+    """Capture provider-configured thinking/reasoning fields for ``thinking_effort='follow'``."""
+    out: dict[str, str] = {}
+    extra_body = provider_config.get("custom_extra_body")
+    if isinstance(extra_body, dict):
+        # Unwrap accidental nested {"extra_body": {...}} as AstrBot openai_source does.
+        inner = extra_body.get("extra_body") if isinstance(extra_body.get("extra_body"), dict) else extra_body
+        effort = inner.get("reasoning_effort") or extra_body.get("reasoning_effort")
+        if isinstance(effort, str) and effort.strip():
+            out["reasoning_effort"] = effort.strip()
+        raw_tc = inner.get("thinkingConfig") or extra_body.get("thinkingConfig")
+        if isinstance(raw_tc, dict) and raw_tc:
+            out["thinking_config_json"] = json.dumps(raw_tc, ensure_ascii=False)
+
+    gm_tc = provider_config.get("gm_thinking_config")
+    if isinstance(gm_tc, dict):
+        budget = gm_tc.get("budget")
+        if budget not in (None, "") and not isinstance(budget, bool):
+            try:
+                out["thinking_budget"] = str(int(budget))
+            except (TypeError, ValueError):
+                pass
+    return tuple(out.items())
+
+
 def _build_spec_from_resolved_fields(
     raw: SlotRawConfig,
     cfg: HearVoiceConfig,
@@ -267,6 +327,8 @@ def _build_spec_from_resolved_fields(
     proxy: str,
     source_desc: str,
     from_provider: bool,
+    custom_headers: tuple[tuple[str, str], ...] = (),
+    provider_thinking_config: tuple[tuple[str, str], ...] = (),
 ) -> SttEndpointSpec | None:
     if not api_key:
         return None
@@ -293,6 +355,8 @@ def _build_spec_from_resolved_fields(
                 proxy=proxy,
                 verify_ssl=cfg.verify_ssl,
                 source_desc=f"{source_desc}:text_norm",
+                custom_headers=custom_headers,
+                provider_thinking_config=provider_thinking_config,
             )
         return SttEndpointSpec(
             slot=raw.slot,
@@ -308,6 +372,7 @@ def _build_spec_from_resolved_fields(
             verify_ssl=cfg.verify_ssl,
             source_desc=source_desc,
             text_normalize_endpoint=text_norm_ep,
+            custom_headers=custom_headers,
         )
 
     if engine_kind == "openai_whisper":
@@ -323,6 +388,7 @@ def _build_spec_from_resolved_fields(
             proxy=proxy,
             verify_ssl=cfg.verify_ssl,
             source_desc=source_desc,
+            custom_headers=custom_headers,
         )
 
     effective_base = raw_api_base
@@ -354,6 +420,8 @@ def _build_spec_from_resolved_fields(
         proxy=proxy,
         verify_ssl=cfg.verify_ssl,
         source_desc=source_desc,
+        custom_headers=custom_headers,
+        provider_thinking_config=provider_thinking_config,
     )
 
 
@@ -385,6 +453,8 @@ async def resolve_slot_endpoint(
             )
             source_id = str(pconf.get("provider_source_id", "") or pconf.get("provider", "") or "")
             proxy = raw.proxy or str(pconf.get("proxy", "") or "").strip()
+            custom_headers = _extract_custom_headers(pconf, provider)
+            provider_thinking = _extract_provider_thinking_config(pconf)
             spec = _build_spec_from_resolved_fields(
                 raw,
                 cfg,
@@ -396,6 +466,8 @@ async def resolve_slot_endpoint(
                 proxy=proxy,
                 source_desc=f"provider:{raw.provider_id}",
                 from_provider=True,
+                custom_headers=custom_headers,
+                provider_thinking_config=provider_thinking,
             )
             if spec is not None:
                 return spec
@@ -447,11 +519,37 @@ class SttHttpTransport:
             await self._session.close()
         self._session = None
 
-    def record_empty_output(self, endpoint: SttEndpointSpec, reason: str) -> None:
-        self.last_error = f"HTTP 200 empty output ({reason})"
+    def record_empty_output(self, endpoint: SttEndpointSpec, reason: str) -> str:
+        err = f"HTTP 200 empty output ({reason})"
+        self.last_error = err
         logger.warning(
             f"[HearVoice] 上游返回空转写结果 "
             f"(engine={endpoint.engine_kind}, model={endpoint.model}, reason={reason})"
+        )
+        return err
+
+    async def post_json_result(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        payload: dict[str, Any],
+        endpoint: SttEndpointSpec,
+    ) -> tuple[dict[str, Any] | None, str]:
+        return await self._request_json_result(
+            url, headers=headers, endpoint=endpoint, json_payload=payload
+        )
+
+    async def post_multipart_result(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        form_factory: Callable[[], aiohttp.FormData],
+        endpoint: SttEndpointSpec,
+    ) -> tuple[dict[str, Any] | None, str]:
+        return await self._request_json_result(
+            url, headers=headers, endpoint=endpoint, form_factory=form_factory
         )
 
     async def post_json(
@@ -462,9 +560,10 @@ class SttHttpTransport:
         payload: dict[str, Any],
         endpoint: SttEndpointSpec,
     ) -> dict[str, Any] | None:
-        return await self._request_json(
-            url, headers=headers, endpoint=endpoint, json_payload=payload
+        data, _ = await self.post_json_result(
+            url, headers=headers, payload=payload, endpoint=endpoint
         )
+        return data
 
     async def post_multipart(
         self,
@@ -474,11 +573,12 @@ class SttHttpTransport:
         form_factory: Callable[[], aiohttp.FormData],
         endpoint: SttEndpointSpec,
     ) -> dict[str, Any] | None:
-        return await self._request_json(
-            url, headers=headers, endpoint=endpoint, form_factory=form_factory
+        data, _ = await self.post_multipart_result(
+            url, headers=headers, form_factory=form_factory, endpoint=endpoint
         )
+        return data
 
-    async def _request_json(
+    async def _request_json_result(
         self,
         url: str,
         *,
@@ -486,14 +586,14 @@ class SttHttpTransport:
         endpoint: SttEndpointSpec,
         json_payload: dict[str, Any] | None = None,
         form_factory: Callable[[], aiohttp.FormData] | None = None,
-    ) -> dict[str, Any] | None:
-        self.last_error = ""
+    ) -> tuple[dict[str, Any] | None, str]:
         session = await self._get_session()
         proxy = endpoint.proxy or None
         ssl_opt: Any = None if endpoint.verify_ssl else False
         retries = max(0, self.cfg.retry_times)
         safe_url = redact_url(url)
         secrets = (endpoint.api_key,) if endpoint.api_key else ()
+        call_error = ""
 
         for attempt in range(retries + 1):
             try:
@@ -514,31 +614,35 @@ class SttHttpTransport:
                             data = json.loads(raw)
                         except json.JSONDecodeError:
                             summary = sanitize_error_message(raw, secrets=secrets)
-                            self.last_error = f"HTTP 200 invalid JSON: {summary}"
+                            call_error = f"HTTP 200 invalid JSON: {summary}"
+                            self.last_error = call_error
                             logger.warning(
                                 f"[HearVoice] 上游返回非 JSON 响应 "
                                 f"(engine={endpoint.engine_kind}, url={safe_url}, model={endpoint.model}): {summary}"
                             )
-                            return None
+                            return None, call_error
                         if isinstance(data, dict) and data.get("error"):
                             summary = sanitize_error_message(raw, secrets=secrets)
-                            self.last_error = f"HTTP 200 error payload: {summary}"
+                            call_error = f"HTTP 200 error payload: {summary}"
+                            self.last_error = call_error
                             logger.warning(
                                 f"[HearVoice] 上游在 HTTP 200 中返回错误载荷 "
                                 f"(engine={endpoint.engine_kind}, url={safe_url}, model={endpoint.model}): {summary}"
                             )
-                            return None
+                            return None, call_error
                         if not isinstance(data, dict):
-                            self.last_error = f"HTTP 200 unexpected JSON {type(data).__name__}"
+                            call_error = f"HTTP 200 unexpected JSON {type(data).__name__}"
+                            self.last_error = call_error
                             logger.warning(
                                 f"[HearVoice] 上游返回非对象 JSON ({type(data).__name__}, "
                                 f"engine={endpoint.engine_kind}, url={safe_url}, model={endpoint.model})"
                             )
-                            return None
-                        return data
+                            return None, call_error
+                        return data, ""
 
                     summary = sanitize_error_message(raw, secrets=secrets)
-                    self.last_error = f"HTTP {resp.status}: {summary}"
+                    call_error = f"HTTP {resp.status}: {summary}"
+                    self.last_error = call_error
                     if _is_retryable_status(resp.status):
                         if attempt < retries:
                             logger.warning(
@@ -553,16 +657,17 @@ class SttHttpTransport:
                             f"[HearVoice] 上游返回 HTTP {resp.status} 且重试耗尽 "
                             f"(engine={endpoint.engine_kind}, url={safe_url}, model={endpoint.model}): {summary}"
                         )
-                        return None
+                        return None, call_error
 
                     logger.warning(
                         f"[HearVoice] 上游返回不可重试 HTTP {resp.status} "
                         f"(engine={endpoint.engine_kind}, url={safe_url}, model={endpoint.model}): {summary}"
                     )
-                    return None
+                    return None, call_error
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 err_msg = sanitize_error_message(str(exc) or type(exc).__name__, secrets=secrets)
-                self.last_error = f"{type(exc).__name__}: {err_msg}"
+                call_error = f"{type(exc).__name__}: {err_msg}"
+                self.last_error = call_error
                 if attempt < retries:
                     logger.warning(
                         f"[HearVoice] 上游请求网络/超时异常，准备重试 "
@@ -577,17 +682,18 @@ class SttHttpTransport:
                     f"(engine={endpoint.engine_kind}, url={safe_url}, model={endpoint.model}): "
                     f"{type(exc).__name__}: {err_msg}"
                 )
-                return None
+                return None, call_error
             except Exception as exc:
                 err_msg = sanitize_error_message(str(exc) or type(exc).__name__, secrets=secrets)
-                self.last_error = f"{type(exc).__name__}: {err_msg}"
+                call_error = f"{type(exc).__name__}: {err_msg}"
+                self.last_error = call_error
                 logger.warning(
                     f"[HearVoice] 上游请求未预期异常 "
                     f"(engine={endpoint.engine_kind}, url={safe_url}, model={endpoint.model}): "
                     f"{type(exc).__name__}: {err_msg}"
                 )
-                return None
-        return None
+                return None, call_error
+        return None, call_error
 
 
 class OpenAIWhisperClient:
@@ -617,14 +723,14 @@ class OpenAIWhisperClient:
     async def close(self) -> None:
         await self._transport.close()
 
-    async def transcribe(
+    async def transcribe_with_error(
         self,
         audio: ResolvedAudio,
         *,
         endpoint: SttEndpointSpec,
-    ) -> str:
+    ) -> tuple[str, str]:
         url = normalize_openai_whisper_url(endpoint.api_base)
-        headers = {"Authorization": f"Bearer {endpoint.api_key}"}
+        headers = merge_endpoint_headers(endpoint, {"Authorization": f"Bearer {endpoint.api_key}"})
         raw_bytes = audio.get_bytes()
         ext = audio.audio_format or "wav"
         filename = f"speech.{ext}"
@@ -637,14 +743,24 @@ class OpenAIWhisperClient:
             form.add_field("model", model_name)
             return form
 
-        data = await self._transport.post_multipart(
+        data, err = await self._transport.post_multipart_result(
             url, headers=headers, form_factory=_build_form, endpoint=endpoint
         )
         if not data:
-            return ""
+            return "", err
         text = str(data.get("text") or "").strip()
         if not text:
-            self._transport.record_empty_output(endpoint, "empty_text")
+            err = self._transport.record_empty_output(endpoint, "empty_text")
+            return "", err
+        return text, ""
+
+    async def transcribe(
+        self,
+        audio: ResolvedAudio,
+        *,
+        endpoint: SttEndpointSpec,
+    ) -> str:
+        text, _ = await self.transcribe_with_error(audio, endpoint=endpoint)
         return text
 
 
@@ -660,6 +776,7 @@ class HearVoiceEngine:
         gemini_client: GeminiClient | None = None,
         deepseek_client: DeepSeekAsrClient | None = None,
         whisper_client: OpenAIWhisperClient | None = None,
+        cache: TranscriptCache | None = None,
     ) -> None:
         self.context = context
         self.cfg = cfg
@@ -667,6 +784,16 @@ class HearVoiceEngine:
         self.gemini_client = gemini_client or GeminiClient(cfg, transport=self._transport)
         self.deepseek_client = deepseek_client or DeepSeekAsrClient(cfg, transport=self._transport)
         self.whisper_client = whisper_client or OpenAIWhisperClient(cfg, transport=self._transport)
+        if cache is not None:
+            self.cache = cache
+        else:
+            self.cache = TranscriptCache(
+                db_path=cfg.cache_db_path,
+                max_entries=cfg.cache_max_entries,
+                ttl_sec=cfg.cache_ttl_sec,
+                enabled=cfg.enable_transcript_cache,
+                persist_sqlite=True,
+            )
 
     @property
     def last_error(self) -> str:
@@ -680,12 +807,56 @@ class HearVoiceEngine:
         return await resolve_endpoints(self.context, self.cfg)
 
     async def close(self) -> None:
+        await self.cache.close()
         await self._transport.close()
         for client in (self.gemini_client, self.deepseek_client, self.whisper_client):
             if getattr(client, "_transport", None) is not self._transport and callable(
                 getattr(client, "close", None)
             ):
                 await client.close()
+
+    async def _call_gemini_client(
+        self,
+        audio: ResolvedAudio,
+        *,
+        instruction: str,
+        endpoint: SttEndpointSpec,
+    ) -> tuple[str, str]:
+        fn = getattr(self.gemini_client, "transcribe_with_error", None)
+        if callable(fn):
+            return await fn(audio, instruction=instruction, endpoint=endpoint)
+        text = await self.gemini_client.transcribe(audio, instruction=instruction, endpoint=endpoint)
+        err = "" if text else str(getattr(self.gemini_client, "last_error", "") or "")
+        return text, err
+
+    async def _call_deepseek_client(
+        self,
+        audio: ResolvedAudio,
+        *,
+        endpoint: SttEndpointSpec,
+        ffmpeg_path: str,
+    ) -> tuple[str, str]:
+        fn = getattr(self.deepseek_client, "transcribe_with_error", None)
+        if callable(fn):
+            return await fn(audio, endpoint=endpoint, ffmpeg_path=ffmpeg_path)
+        text = await self.deepseek_client.transcribe(
+            audio, endpoint=endpoint, ffmpeg_path=ffmpeg_path
+        )
+        err = "" if text else str(getattr(self.deepseek_client, "last_error", "") or "")
+        return text, err
+
+    async def _call_whisper_client(
+        self,
+        audio: ResolvedAudio,
+        *,
+        endpoint: SttEndpointSpec,
+    ) -> tuple[str, str]:
+        fn = getattr(self.whisper_client, "transcribe_with_error", None)
+        if callable(fn):
+            return await fn(audio, endpoint=endpoint)
+        text = await self.whisper_client.transcribe(audio, endpoint=endpoint)
+        err = "" if text else str(getattr(self.whisper_client, "last_error", "") or "")
+        return text, err
 
     async def _run_endpoint(
         self,
@@ -701,44 +872,67 @@ class HearVoiceEngine:
     ) -> tuple[TranscriptionResult | None, str]:
         effective_mode = "simple" if endpoint.is_pure_stt else output_mode
         instruction = ""
+        err_detail = ""
 
         if endpoint.engine_kind == "deepseek_asr":
-            raw_output = await self.deepseek_client.transcribe(
+            raw_output, err_detail = await self._call_deepseek_client(
                 audio, endpoint=endpoint, ffmpeg_path=ffmpeg_path
             )
         elif endpoint.engine_kind == "openai_whisper":
-            raw_output = await self.whisper_client.transcribe(audio, endpoint=endpoint)
+            raw_output, err_detail = await self._call_whisper_client(audio, endpoint=endpoint)
         else:
             instruction = build_stt_instruction(
                 output_mode,
                 custom_instruction=custom_instruction,
                 user_text=user_text,
             )
-            raw_output = await self.gemini_client.transcribe(
-                audio, instruction=instruction, endpoint=endpoint
+            upload_audio = audio
+            if endpoint.api_format == "openai_compat" and (
+                (upload_audio.audio_format or "").strip().lower() not in ("wav", "mp3")
+            ):
+                converted = await transcode_audio_for_openai_input_audio(
+                    upload_audio, ffmpeg_path=ffmpeg_path, timeout_sec=self.cfg.timeout_sec
+                )
+                if converted is None:
+                    fmt_name = upload_audio.audio_format or "unknown"
+                    logger.warning(
+                        f"[HearVoice] OpenAI input_audio 仅支持 wav/mp3，无法在缺少 ffmpeg 时上传 {fmt_name}"
+                    )
+                    return None, f"unsupported_openai_audio_format:{fmt_name}"
+                upload_audio = converted
+
+            if (
+                self.cfg.compress_wav_before_upload
+                and ffmpeg_path
+                and (upload_audio.audio_format or "").strip().lower() == "wav"
+            ):
+                upload_audio = await compress_wav_for_llm_upload(
+                    upload_audio,
+                    ffmpeg_path=ffmpeg_path,
+                    target_format="mp3",
+                    timeout_sec=self.cfg.timeout_sec,
+                )
+
+            raw_output, err_detail = await self._call_gemini_client(
+                upload_audio, instruction=instruction, endpoint=endpoint
             )
             if not raw_output and ffmpeg_path:
                 is_already_wav = (
-                    (audio.audio_format or "").strip().lower() == "wav"
-                    or (audio.mime_type or "").split(";", 1)[0].strip().lower()
+                    (upload_audio.audio_format or "").strip().lower() == "wav"
+                    or (upload_audio.mime_type or "").split(";", 1)[0].strip().lower()
                     in ("audio/wav", "audio/x-wav", "audio/wave")
-                )
-                err_detail = str(
-                    getattr(self.gemini_client, "last_error", "")
-                    or getattr(self._transport, "last_error", "")
-                    or ""
                 )
                 if not is_already_wav and is_unsupported_audio_format_400(err_detail):
                     logger.warning(
                         "[HearVoice] 主通道拒绝当前音频格式 "
-                        f"({audio.mime_type or audio.audio_format or 'unknown'})，"
+                        f"({upload_audio.mime_type or upload_audio.audio_format or 'unknown'})，"
                         "尝试转码为 16kHz 单声道 WAV 重试一次"
                     )
                     wav_audio = await transcode_audio_to_wav_resolved(
-                        audio, ffmpeg_path=ffmpeg_path
+                        upload_audio, ffmpeg_path=ffmpeg_path
                     )
                     if wav_audio is not None:
-                        raw_output = await self.gemini_client.transcribe(
+                        raw_output, err_detail = await self._call_gemini_client(
                             wav_audio, instruction=instruction, endpoint=endpoint
                         )
 
@@ -748,12 +942,7 @@ class HearVoiceEngine:
             max_chars=max(self.cfg.max_transcript_chars * 2, 4000),
         )
         if not raw_output:
-            detail = str(
-                getattr(self._transport, "last_error", "")
-                or getattr(self.gemini_client, "last_error", "")
-                or getattr(self.deepseek_client, "last_error", "")
-                or ""
-            ).strip()
+            detail = (err_detail or "").strip()
             return None, f"empty_response:{detail}" if detail else "empty_response"
 
         if is_provider_error_text(raw_output):
@@ -836,6 +1025,31 @@ class HearVoiceEngine:
             "ok",
         )
 
+    async def _store_cache(
+        self, cache_key: str, res: TranscriptionResult, *, requested_mode: str
+    ) -> None:
+        if not cache_key or not self.cache.enabled or not res.transcript:
+            return
+        # Never cache a degraded pure-STT fallback result under a rich-mode key.
+        if res.fallback_used and requested_mode == "rich" and not res.is_rich:
+            return
+        await self.cache.put(
+            cache_key,
+            CachedTranscription(
+                raw_text=res.raw_text,
+                transcript=res.transcript,
+                emotion=res.rich_result.emotion,
+                speaker=res.rich_result.speaker,
+                speed=res.rich_result.speed,
+                ambient=res.rich_result.ambient,
+                summary=res.rich_result.summary,
+                is_silent=res.rich_result.is_silent,
+                engine_used=res.engine_used,
+                model_used=res.model_used,
+                is_rich=res.is_rich,
+            ),
+        )
+
     async def transcribe_audio(
         self,
         audio: ResolvedAudio,
@@ -846,12 +1060,41 @@ class HearVoiceEngine:
         ffmpeg_path: str = "",
         primary: SttEndpointSpec | None = None,
         fallback: SttEndpointSpec | None = None,
+        use_cache: bool = True,
     ) -> tuple[TranscriptionResult | None, str]:
-        """Transcribe audio using Primary endpoint and fail over seamlessly to Fallback."""
+        """Transcribe audio using SHA-256 cache, then Primary endpoint with Fallback failover."""
+        mode = output_mode or self.cfg.output_mode
+        cache_key = ""
+        if use_cache and self.cache.enabled:
+            try:
+                sha = await asyncio.to_thread(audio.get_sha256)
+                cache_key = build_transcript_cache_key(
+                    sha,
+                    output_mode=mode,
+                    custom_instruction=custom_instruction,
+                    enable_text_normalize=self.cfg.enable_text_normalize,
+                )
+                cached = await self.cache.get(cache_key)
+                if cached is not None:
+                    return (
+                        TranscriptionResult(
+                            raw_text=cached.raw_text,
+                            transcript=cached.transcript,
+                            rich_result=cached.to_rich_result(),
+                            engine_used=cached.engine_used,
+                            model_used=cached.model_used,
+                            fallback_used=False,
+                            is_rich=cached.is_rich,
+                            status="cache_hit",
+                        ),
+                        "cache_hit",
+                    )
+            except Exception as exc:
+                logger.warning(f"[HearVoice] 查询转写缓存失败，继续正常识别: {type(exc).__name__}")
+
         if primary is None and fallback is None:
             primary, fallback = await self.resolve_endpoints()
 
-        mode = output_mode or self.cfg.output_mode
         if primary is None and fallback is None:
             return None, "no_endpoint"
 
@@ -860,7 +1103,7 @@ class HearVoiceEngine:
             logger.warning(
                 f"[HearVoice] 主识别通道未配置，直接使用回退通道 ({self.safe_endpoint_summary(fallback)})"
             )
-            return await self._run_endpoint(
+            fb_only_res, fb_only_status = await self._run_endpoint(
                 audio,
                 endpoint=fallback,
                 output_mode=mode,
@@ -869,6 +1112,9 @@ class HearVoiceEngine:
                 ffmpeg_path=ffmpeg_path,
                 is_fallback=True,
             )
+            if fb_only_res is not None:
+                await self._store_cache(cache_key, fb_only_res, requested_mode=mode)
+            return fb_only_res, fb_only_status
 
         res, status = await self._run_endpoint(
             audio,
@@ -881,6 +1127,7 @@ class HearVoiceEngine:
             text_norm_fallback_ep=fallback,
         )
         if res is not None:
+            await self._store_cache(cache_key, res, requested_mode=mode)
             return res, "ok"
 
         if fallback is not None:
@@ -902,6 +1149,7 @@ class HearVoiceEngine:
                 is_fallback=True,
             )
             if fb_res is not None:
+                await self._store_cache(cache_key, fb_res, requested_mode=mode)
                 return fb_res, "ok"
             return None, fb_status
 

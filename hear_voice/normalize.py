@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
@@ -160,35 +161,64 @@ def clean_transcript(text: str, *, enabled: bool = True, max_chars: int = 2000) 
     return cleaned
 
 
+_CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+_HTML_ERROR_PAGE_RE = re.compile(
+    r"^\s*(?:<!doctype\s+html\b|<html\b).*?<title\b[^>]*>[^<]*\b(?:400|401|403|404|408|429|500|502|503|504)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_STRUCTURAL_HTTP_ERROR_RE = re.compile(
+    r"^(?:http\s+[45]\d{2}\b|error(?:\s+[45]\d{2})?\s*[:\-]|api\s+error\s*[:\-]|"
+    r"upstream\s+error\s*[:\-]|[45]\d{2}\s+(?:bad\s+request|unauthorized|forbidden|"
+    r"not\s+found|too\s+many\s+requests|internal\s+server\s+error|bad\s+gateway|"
+    r"service\s+unavailable|gateway\s+timeout)\b)",
+    re.IGNORECASE,
+)
+_STRUCTURAL_RELAY_DEPRECATION_RE = re.compile(
+    r"^(?:models/[\w./:-]+\s+is\s+not\s+found\s+for\s+api\s+version\b|"
+    r"[\w\s./:-]{1,80}\s+is\s+no\s+longer\s+available\.\s*please\s+switch\s+to\s+a\s+supported\s+model\b)",
+    re.IGNORECASE,
+)
+
+
 def is_provider_error_text(text: str) -> bool:
-    """Detect relay/provider errors wrapped inside an HTTP 200 text payload."""
-    compact = re.sub(r"\s+", " ", (text or "").strip())
-    if not compact:
+    """Structurally detect relay/provider error payloads wrapped inside HTTP 200 text.
+
+    Avoids English keyword blacklists (such as bare ``permission denied``,
+    ``quota exceeded``, or ``deprecated``) so spoken technical phrases are never
+    mistaken for upstream API failures.
+    """
+    raw = (text or "").strip()
+    if not raw:
         return False
 
-    lowered = compact.lower()
-    exact_markers = (
-        "is no longer available. please switch",
-        "please switch to a supported model",
-        "not found for api version",
-        "api key not valid",
-        "permission denied",
-        "quota exceeded",
-        "resource exhausted",
-        "unsupported mime type",
-        "invalid image input",
-    )
-    if any(marker in lowered for marker in exact_markers):
+    # 1. Structural JSON error envelope: {"error": ...}
+    if raw.startswith("{") and raw.endswith("}"):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("error"):
+            return True
+
+    # 2. Structural HTML error page (e.g., nginx/Cloudflare 502/503/504)
+    if _HTML_ERROR_PAGE_RE.search(raw):
         return True
 
-    if re.search(
-        r"\b(?:gemini|model|models/)[\w\s./:-]{0,120}"
-        r"(?:deprecated|not available|not found|unsupported|not supported|does not exist)\b",
-        lowered,
-    ):
+    # 3. Natural speech with CJK characters or rich 6-field markers is never a raw API error.
+    if _CJK_CHAR_RE.search(raw):
+        return False
+
+    compact = re.sub(r"\s+", " ", raw)
+    if len(compact) > 400:
+        return False
+
+    # 4. Structural HTTP status / API error prefix or official deprecation banner.
+    if _STRUCTURAL_HTTP_ERROR_RE.match(compact):
+        return True
+    if _STRUCTURAL_RELAY_DEPRECATION_RE.match(compact):
         return True
 
-    return bool(re.search(r'^\s*\{.*"error"\s*:', text or "", flags=re.DOTALL))
+    return False
 
 
 def is_instruction_hallucination(text: str, instruction: str) -> bool:
