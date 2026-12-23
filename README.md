@@ -1,6 +1,6 @@
 # 我听得见语音 (`astrbot_plugin_hear_voice`)
 
-> 当前版本 **0.1.0** ｜ 适配 **AstrBot >= 4.24.1**（基于符号存在性论证：依赖 `TextPart.mark_as_temp()` 的 `_no_save` 机制；已在 AstrBot `4.29.1` 源码契约上完成离线验证）
+> 当前版本 **0.2.0** ｜ 适配 **AstrBot >= 4.24.1**（基于符号存在性论证：依赖 `TextPart.mark_as_temp()` 的 `_no_save` 机制；已在 AstrBot `4.30` 源码契约上完成离线验证）
 
 一个面向 AstrBot 的**非抢答、双阶段、多引擎主备**语音理解插件，原生支持 **Gemini 多模态**（原生 `generateContent` / OpenAI 兼容 `input_audio`）、**DeepSeek 官方 ASR**（`POST /v1/tools/asr`）与 **OpenAI Whisper** 自由主/备组合，默认静默放行失败策略（`on_stt_fail="pass"`），原生兼容「我会永远陪着你」（`astrbot_plugin_private_companion`）与「我会牢牢记住你」（`astrbot_plugin_memory_companion`）。
 
@@ -46,7 +46,8 @@ astrbot_plugin_hear_voice/
 │   ├── gemini_client.py         # Gemini 原生（generateContent）与 OpenAI 兼容（input_audio）协议适配器
 │   ├── deepseek_client.py       # DeepSeek 官方 ASR（POST /v1/tools/asr）multipart 客户端与 URL 规范化
 │   ├── engine.py                # 统一 SttEndpointSpec、引擎自动判定、共享 HTTP 重试传输层、Whisper 与主备切换引擎
-│   ├── hook_pipeline.py         # 两阶段非抢答核心管线、双前缀契约导出、纯转写零空块护栏与音频清理
+│   ├── hook_pipeline.py         # 两阶段非抢答核心管线、防抖声学保留、多语音去重、双前缀契约导出与 KV-Cache 安全清理
+│   ├── transcript_cache.py      # SHA-256 内存 LRU + 本地 SQLite 持久化转写缓存（重复/引用语音 0ms 命中）
 │   └── stt_provider.py          # 可选 hear_voice_stt ProviderType.SPEECH_TO_TEXT 适配器（委托统一主备引擎）
 └── tests/                       # 全量离线单元测试与契约验证套件
 ```

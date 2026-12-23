@@ -211,7 +211,12 @@ async def test_rich_mode_two_stage_non_hijacking_dual_extras_and_record_preserve
     assert len(injected) == 1
     assert injected[0]._no_save is True
     assert "软声哄人" in injected[0].text
-    assert req.contexts[0]["content"] == [{"type": "text", "text": "旧文本"}]
+    # KV-Cache protection: historical req.contexts MUST NEVER be mutated in-place!
+    assert req.contexts[0]["content"] == [
+        {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,AAA"}},
+        {"type": "text", "text": "[Audio Attachment: path C:/temp/old.wav]"},
+        {"type": "text", "text": "旧文本"},
+    ]
     await pipe.shutdown()
 
 
@@ -468,7 +473,13 @@ async def test_concurrency_semaphore_caps_parallel_requests():
     client = _StubClient("并发测试", delay=0.05)
     pipe = HearVoicePipeline(ctx, cfg, client=client)
 
-    events = [FakeEvent(messages=[Record(file=make_data_uri_wav())], sender_id=str(i)) for i in range(6)]
+    events = [
+        FakeEvent(
+            messages=[Record(file=make_data_uri_wav(duration_ms=80 + i * 20))],
+            sender_id=str(i),
+        )
+        for i in range(6)
+    ]
     await asyncio.gather(*(_collect_stage1(pipe, ev) for ev in events))
 
     assert client.calls == 6
@@ -611,7 +622,7 @@ async def test_group_probability_zero_caches_context_without_stopping_event():
 
 
 @pytest.mark.asyncio
-async def test_stage2_contexts_fallback_when_extra_parts_missing():
+async def test_stage2_never_mutates_historical_contexts_when_extra_parts_missing():
     ctx = _make_ctx()
     cfg = HearVoiceConfig.from_mapping(
         {
@@ -624,17 +635,17 @@ async def test_stage2_contexts_fallback_when_extra_parts_missing():
     ev = FakeEvent(messages=[Record(file=make_data_uri_wav())])
     await _collect_stage1(pipe, ev)
 
+    original_contexts = [{"role": "user", "content": "[Audio Attachment: path /tmp/voice.wav]"}]
     req_minimal = types.SimpleNamespace(
         prompt="<attachment>",
         audio_urls=["/tmp/voice.wav"],
-        contexts=[{"role": "user", "content": "[Audio Attachment: path /tmp/voice.wav]"}],
+        contexts=[dict(original_contexts[0])],
     )
     await pipe.process_llm_request(ev, req_minimal)
     assert req_minimal.audio_urls == []
     assert req_minimal.prompt == "[语音消息]: 别生气啦，晚上一起去吃拉面嘛。"
-    assert req_minimal.contexts[0]["content"] == "[语音消息]"
-    assert req_minimal.contexts[-1]["_no_save"] is True
-    assert "软声哄人" in req_minimal.contexts[-1]["content"]
+    # Historical req.contexts is strictly immutable to preserve prompt KV-Cache prefix.
+    assert req_minimal.contexts == original_contexts
     await pipe.shutdown()
 
 

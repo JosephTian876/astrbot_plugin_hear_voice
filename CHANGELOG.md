@@ -1,5 +1,20 @@
 # 更新日志
 
+## 0.2.0
+
+### 新增
+- 新增用户可配的 **思考强度 (`thinking_effort`)** 配置，默认 **`"follow"`（跟随模型提供商设置）**，绝不强行降级所选模型；支持显式覆盖为 `"minimal"` / `"low"` / `"medium"` / `"high"`，自动映射到 Gemini 原生 `generationConfig.thinkingConfig` 或 OpenAI 兼容 `reasoning_effort`。
+- 新增 **SHA-256 持久化转写缓存 (`hear_voice/transcript_cache.py`)**：内存 LRU + SQLite（WAL）双层缓存，重复或二次引用同一语音 0ms 命中，零重复转码与 API 费用。
+- 新增 **跳过引用机器人自己发出的语音 (`skip_self_quoted_voice`)**，避免群友引用机器人刚发出的 TTS 语音时重复转写阻塞管线。
+- 新增 **上传前自动压缩大体积 WAV (`compress_wav_before_upload`)**：当检测到 `ffmpeg` 时将较大未压缩 WAV 压缩为轻量 16kHz 32kbps MP3 再做 Base64 上传（体积缩减约 12 倍），同时完整保留原始无损 WAV 供 DeepSeek ASR 与 HTTP 400 重试使用。
+
+### 修复与优化
+- **并发与性能**：单条消息多语音改用受限并发 `asyncio.gather`；重构 `SttHttpTransport` 改为按次返回 `(data, error)`，根除多并发下共享 `last_error` 的竞态条件。
+- **KV-Cache 安全**：阶段 2 彻底停止原地修改历史 `req.contexts`，所有临时声学上下文严格限定在 `req.extra_user_content_parts` 中以 `_no_save=True` 注入。
+- **OpenAI 兼容（`input_audio`）完整适配**：自动将 `ogg` 等非 `wav`/`mp3` 音频转码为 MP3，补齐 `input_audio.format` 400 自动 WAV 重试识别，完整透传 Provider `custom_headers` 与思考配置。
+- **消除口语误杀**：将 `is_provider_error_text` 由英文关键词黑名单改为结构化 JSON/HTML/状态码错误检测，避免自然口语中提及 `permission denied` / `deprecated` / `quota exceeded` 被误丢弃。
+- **格式与陪伴联动修复**：收紧 SILK 魔数识别为 `#!SILK` 避免误判带 `SILK` 字样的 MP3 ID3 标签；放行 `.slk` 与受控目录内的魔数验证无后缀音频；修复与 `private_companion` 多语音时的重复临时块注入，并跨防抖合并保留阶段 2 声学线索。
+
 ## 0.1.0
 
 ### 新增

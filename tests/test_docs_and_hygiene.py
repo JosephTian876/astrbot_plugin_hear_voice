@@ -22,7 +22,7 @@ def test_metadata_yaml_and_versions_stay_in_sync():
     assert meta["name"] == "astrbot_plugin_hear_voice"
     assert meta["display_name"] == "我听得见语音"
     assert meta["repo"] == "https://github.com/JosephTian876/astrbot_plugin_hear_voice"
-    assert meta["version"] == "0.1.0"
+    assert meta["version"] == "0.2.0"
     assert re.fullmatch(r"\d+\.\d+\.\d+", str(meta["version"]))
     assert f"当前版本 **{meta['version']}**" in readme
     assert f"## {meta['version']}" in changelog
@@ -43,6 +43,10 @@ def test_conf_schema_valid_types_labels_defaults_and_secret_flags():
                 assert "/" in label, f"{key} label should be bilingual: {label}"
 
     assert schema["on_stt_fail"]["default"] == "pass"
+    assert schema["thinking_effort"]["default"] == "follow"
+    assert schema["skip_self_quoted_voice"]["default"] is True
+    assert schema["enable_transcript_cache"]["default"] is True
+    assert schema["compress_wav_before_upload"]["default"] is True
     assert schema["api_key"].get("secret") is True
     assert schema["fallback_api_key"].get("secret") is True
     assert schema["provider_id"].get("_special") == "select_provider"
@@ -102,6 +106,7 @@ def test_docs_api_and_readme_tree_cover_all_modules_and_extras():
         "deepseek_client.py",
         "engine.py",
         "hook_pipeline.py",
+        "transcript_cache.py",
         "stt_provider.py",
     }
     assert actual_modules == expected_modules

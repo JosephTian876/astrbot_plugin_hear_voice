@@ -81,10 +81,19 @@ def test_clean_transcript_collapses_newlines_and_truncates():
 
 
 def test_provider_error_and_hallucination_detection():
+    # Genuine structural errors are detected
     assert is_provider_error_text("Gemini 3 Pro is no longer available. Please switch to a supported model.")
     assert is_provider_error_text('{"error": {"code": 400, "message": "Unsupported MIME type"}}')
-    assert is_provider_error_text("Quota exceeded for this project")
+    assert is_provider_error_text("HTTP 429: RESOURCE_EXHAUSTED quota exceeded")
+    assert is_provider_error_text("<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>")
+    assert is_provider_error_text("models/gemini-1.0-pro is not found for API version v1beta")
+
+    # Natural speech (including English technical phrases!) is NEVER falsely rejected
     assert not is_provider_error_text("1) 原话转写：我们去喝奶茶吧")
+    assert not is_provider_error_text("刚才调接口报了 permission denied，而且提示 quota exceeded")
+    assert not is_provider_error_text("听说 gemini 2.5 flash deprecated 了")
+    assert not is_provider_error_text("I got permission denied when pushing to the repo")
+    assert not is_provider_error_text("Quota exceeded for this project sounds like a billing alert")
 
     instr = build_stt_instruction("rich")
     assert is_instruction_hallucination(instr, instr)

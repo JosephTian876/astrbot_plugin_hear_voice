@@ -31,6 +31,8 @@ class Reply:
     chain: list[Any] = field(default_factory=list)
     message_str: str = ""
     sender_nickname: str = ""
+    sender_id: str | int = ""
+    qq: str | int = ""
     type: Any = field(default_factory=lambda: _ComponentType("Reply"))
 
 

@@ -26,7 +26,8 @@
    - 仅当阶段 1 对该事件成功完成转写（`_hear_voice_done=True` / `_gemini_stt_done=True` 且状态为 `"ok"`）时激活：
      - **Gemini `rich` 声学分析路径**：将 `rich` 模式的 6 项声学分析（原话、语气/情绪、说话人/音色、语速/停顿、环境音、大意总结）、语音来源标记（直发 vs 引用）和说话人元信息打包为 `TextPart(text=...).mark_as_temp()`（即 `_no_save=True`）追加到 `req.extra_user_content_parts`（若最小调用桩无 `extra_user_content_parts` 属性，则追加带 `_no_save=True` 的临时消息至 `req.contexts`）。
      - **纯转写引擎路径（`deepseek_asr` / `openai_whisper`）**：即使全局配置 `output_mode="rich"`，只要最终由纯转写引擎成功完成，本插件绝不编造 6 项声学模板，也不注入任何空的 `[语音转写分析]` 临时 `TextPart`，仅以干净纯原话 `[语音消息]: <text>` 进入消息链与 `req.prompt`。
-     - **冗余附件清理**：无论由哪个引擎转写成功，都会自动清理 `req.audio_urls`、以及 `req.extra_user_content_parts` / `req.contexts` 中的 `[Audio Attachment: ...]`、`[Audio Attachment in quoted message: ...]`、`[Voice unavailable]` 与残留 `audio_url` / `input_audio` 块，避免不支持音频模态的对话模型（如 `sta1n`）报错或被双倍计费。
+     - **冗余附件清理**：无论由哪个引擎转写成功，都会自动清理当轮 `req.audio_urls` 与 `req.extra_user_content_parts` 中的 `[Audio Attachment: ...]`、`[Audio Attachment in quoted message: ...]`、`[Voice unavailable]` 与残留 `audio_url` / `input_audio` 块，绝不原地篡改历史 `req.contexts`，完整保护系统提示词与多轮对话 KV-Cache。
+     - **防抖保留与多语音去重**：阶段 2 通过有界短时会话缓冲跨防抖合并保留语音声学线索，并在 `on_llm_request(priority=240000)` 清理多语音场景下重复的 `[语音消息转写：...]` 临时块。
 
 ---
 
