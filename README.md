@@ -1,6 +1,6 @@
 # 我听得见语音 (`astrbot_plugin_hear_voice`)
 
-> 当前版本 **0.3.0** ｜ 适配 **AstrBot >= 4.24.1**（基于符号存在性论证：依赖 `TextPart.mark_as_temp()` 的 `_no_save` 机制；已在 AstrBot `4.30` 源码契约上完成离线验证） ｜ **MIT License**
+> 当前版本 **0.3.1** ｜ 适配 **AstrBot >= 4.24.1**（基于符号存在性论证：依赖 `TextPart.mark_as_temp()` 的 `_no_save` 机制；已在 AstrBot `4.30` 源码契约上完成离线验证） ｜ **MIT License**
 
 一个面向 AstrBot 的**非抢答、双阶段、多引擎主备**语音理解插件，原生支持 **Gemini 多模态**（原生 `generateContent` / OpenAI 兼容 `input_audio`）、**DeepSeek 官方 ASR**（`POST /v1/tools/asr`）与 **OpenAI Whisper** 自由主/备组合，内置 SHA-256 持久化转写缓存、大体积 WAV 自动压缩与默认静默放行失败策略（`on_stt_fail="pass"`），原生兼容「我会永远陪着你」（`astrbot_plugin_private_companion`）与「我会牢牢记住你」（`astrbot_plugin_memory_companion`），并可选通过 CEP v2 接入陪伴小屋第 7 Tab「语音理解」与语音模型卡。
 

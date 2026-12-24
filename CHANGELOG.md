@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.3.1
+
+### 修复与合规
+- **AstrBot 插件市场日志与静态合规**：全仓库生产代码（`main.py` 与 `hear_voice/*.py`）严格统一使用 `from astrbot.api import logger`，零 `import logging` / `logging.getLogger` / `print()` / `__del__`，并由 `tests/test_docs_and_hygiene.py` AST 护栏持续守护；版本号升级至 `0.3.1` 供插件市场全新提交。
+- **非阻塞转写回显（`show_transcript=True`）**：保持旁路 `context.send_message` 发送转写回显与非唤醒安全回退机制，避免污染 `event._has_send_oper` / `event.response_handled` / `event._result` / `event.is_stopped()`，确保 AstrBot 核心 LLM 与 `private_companion` 正常回复。
+- **文档与版本同步**：保持无版本号的通用高清系统架构总览图（`docs/architecture.png`），同步更新 `metadata.yaml`、`README.md`、`hear_voice/cep_bridge.py` 回退版本号及相关离线测试。
+
 ## 0.3.0
 
 ### 新增

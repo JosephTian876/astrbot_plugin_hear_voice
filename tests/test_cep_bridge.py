@@ -477,7 +477,7 @@ async def test_get_status_kpis_badges_and_zero_secret_sanitization(tmp_path):
     status = await plugin.cep_bridge.get_status()
     assert status["schema"] == CAPABILITY_STATUS_SCHEMA
     assert status["state"] == "ready"
-    assert status["version"] == "0.3.0"
+    assert status["version"] == "0.3.1"
     assert len(status["metrics"]) == 4
     metric_labels = [m["label"] for m in status["metrics"]]
     assert metric_labels == ["识别通道", "输出与思考", "转写缓存", "解码与并发"]
