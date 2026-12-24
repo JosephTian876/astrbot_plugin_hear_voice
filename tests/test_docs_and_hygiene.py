@@ -107,6 +107,7 @@ def test_docs_api_and_readme_tree_cover_all_modules_and_extras():
         "engine.py",
         "hook_pipeline.py",
         "transcript_cache.py",
+        "cep_bridge.py",
         "stt_provider.py",
     }
     assert actual_modules == expected_modules

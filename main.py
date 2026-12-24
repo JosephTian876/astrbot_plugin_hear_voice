@@ -10,6 +10,7 @@ from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 
 if __package__:
+    from .hear_voice.cep_bridge import HearVoiceCepBridge
     from .hear_voice.config import HearVoiceConfig
     from .hear_voice.engine import HearVoiceEngine
     from .hear_voice.hook_pipeline import HearVoicePipeline
@@ -18,6 +19,7 @@ if __package__:
         unmount_runtime_stt_provider,
     )
 else:  # pragma: no cover - direct root import
+    from hear_voice.cep_bridge import HearVoiceCepBridge
     from hear_voice.config import HearVoiceConfig
     from hear_voice.engine import HearVoiceEngine
     from hear_voice.hook_pipeline import HearVoicePipeline
@@ -35,6 +37,8 @@ class HearVoicePlugin(Star):
 
     def __init__(self, context: Context, config: AstrBotConfig | dict[str, Any] | None = None):
         super().__init__(context)
+        self._raw_config: Any = config if config is not None else {}
+        self._terminated: bool = False
         raw_config = dict(config or {}) if hasattr(config, "items") else {}
         resolved, notices = HearVoiceConfig.from_mapping_detailed(raw_config)
         self.cfg = resolved
@@ -47,6 +51,7 @@ class HearVoicePlugin(Star):
         self._mounted_stt_provider = mount_runtime_stt_provider(
             context, self.cfg, engine=self.engine
         )
+        self.cep_bridge = HearVoiceCepBridge(self)
 
         logger.info(
             "[HearVoice] 插件已加载: "
@@ -63,6 +68,21 @@ class HearVoicePlugin(Star):
             f"ffmpeg={'✓' if self.pipeline.ffmpeg_path else '✗'}, "
             f"stt_adapter={'✓' if self._mounted_stt_provider else '✗'}"
         )
+
+    def apply_runtime_config(self, cfg: HearVoiceConfig) -> None:
+        """Hot-reload validated runtime config across pipeline, engine, clients, and STT adapter."""
+        self.cfg = cfg
+        self.pipeline.apply_config(cfg)
+        if self._mounted_stt_provider is not None:
+            self._mounted_stt_provider._cfg = cfg
+
+    async def initialize(self) -> None:
+        """Probe active CEP v2 host once on startup (silent no-op when absent or older)."""
+        self.cep_bridge.try_attach()
+
+    def on_companion_cep_ready(self, extension_api: Any) -> bool:
+        """Zero-polling CEP v2 lifecycle hook invoked when companion boots or hot-reloads."""
+        return self.cep_bridge.bind(extension_api)
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=HOOK_PRIORITY)
     async def on_voice_message(self, event: AstrMessageEvent):
@@ -81,7 +101,12 @@ class HearVoicePlugin(Star):
         await self.pipeline.dedupe_companion_multi_voice_parts(event, req)
 
     async def terminate(self) -> None:
-        """Release HTTP transport, background cleanup loop, and optional STT provider mount."""
+        """Release CEP v2 tokens, HTTP transport, background cleanup loop, and optional STT mount."""
+        self._terminated = True
+        try:
+            self.cep_bridge.detach()
+        except Exception as exc:
+            logger.warning(f"[HearVoice] 清理 CEP v2 桥接失败: {type(exc).__name__}")
         try:
             await unmount_runtime_stt_provider(
                 self.context,

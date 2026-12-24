@@ -799,6 +799,16 @@ class HearVoiceEngine:
     def last_error(self) -> str:
         return self._transport.last_error
 
+    def apply_config(self, cfg: HearVoiceConfig) -> None:
+        """Hot-update runtime configuration across transport, clients, and transcript cache."""
+        self.cfg = cfg
+        self._transport.cfg = cfg
+        for client in (self.gemini_client, self.deepseek_client, self.whisper_client):
+            if hasattr(client, "cfg"):
+                client.cfg = cfg
+        if hasattr(self.cache, "set_enabled"):
+            self.cache.set_enabled(cfg.enable_transcript_cache)
+
     @staticmethod
     def safe_endpoint_summary(endpoint: SttEndpointSpec | None) -> str:
         return GeminiClient.safe_endpoint_summary(endpoint)

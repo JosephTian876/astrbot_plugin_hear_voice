@@ -189,7 +189,8 @@ class TranscriptCache:
         self._enabled = bool(enabled) and max_entries > 0 and ttl_sec > 0
         self._max_entries = max(1, int(max_entries)) if max_entries > 0 else 0
         self._ttl_sec = max(0, int(ttl_sec))
-        self._persist_sqlite = bool(persist_sqlite) and self._enabled
+        self._persist_sqlite_requested = bool(persist_sqlite)
+        self._persist_sqlite = self._persist_sqlite_requested and self._enabled
         self._db_path = (db_path or "").strip()
         self._clock = clock or time.time
 
@@ -197,6 +198,8 @@ class TranscriptCache:
         self._lru: OrderedDict[str, tuple[float, CachedTranscription]] = OrderedDict()
         self._conn: sqlite3.Connection | None = None
         self._sqlite_failed = False
+        self._hits = 0
+        self._misses = 0
 
     @property
     def enabled(self) -> bool:
@@ -205,6 +208,48 @@ class TranscriptCache:
     @property
     def db_path(self) -> str:
         return self._db_path
+
+    def set_enabled(self, enabled: bool) -> None:
+        """Toggle caching on/off at runtime without closing or dropping cached entries."""
+        with self._lock:
+            self._enabled = bool(enabled) and self._max_entries > 0 and self._ttl_sec > 0
+            self._persist_sqlite = self._persist_sqlite_requested and self._enabled
+
+    def stats(self) -> dict[str, Any]:
+        """Return lightweight read-only cache counts, TTL, and hit metrics without disk creation."""
+        now = float(self._clock())
+        with self._lock:
+            memory_entries = sum(
+                1
+                for created_at, _ in self._lru.values()
+                if self._ttl_sec <= 0 or (now - created_at) <= self._ttl_sec
+            )
+            sqlite_entries = 0
+            sqlite_active = False
+            if self._conn is not None and not self._sqlite_failed:
+                sqlite_active = True
+                try:
+                    cutoff = now - self._ttl_sec
+                    row = self._conn.execute(
+                        "SELECT COUNT(*) FROM transcript_cache WHERE created_at >= ?",
+                        (cutoff,),
+                    ).fetchone()
+                    sqlite_entries = int(row[0]) if row and row[0] is not None else 0
+                except Exception:
+                    sqlite_entries = 0
+            total_entries = max(memory_entries, sqlite_entries)
+            return {
+                "enabled": self._enabled,
+                "memory_entries": memory_entries,
+                "sqlite_entries": sqlite_entries,
+                "total_entries": total_entries,
+                "max_entries": self._max_entries,
+                "ttl_sec": self._ttl_sec,
+                "hits": self._hits,
+                "misses": self._misses,
+                "sqlite_active": sqlite_active,
+                "persist_sqlite": self._persist_sqlite,
+            }
 
     def _ensure_conn_locked(self) -> sqlite3.Connection | None:
         if not self._persist_sqlite or self._sqlite_failed:
@@ -269,11 +314,13 @@ class TranscriptCache:
                 created_at, entry = hit
                 if now - created_at <= self._ttl_sec:
                     self._lru.move_to_end(key)
+                    self._hits += 1
                     return entry
                 self._lru.pop(key, None)
 
             conn = self._ensure_conn_locked()
             if conn is None:
+                self._misses += 1
                 return None
 
             try:
@@ -282,16 +329,19 @@ class TranscriptCache:
                     (key,),
                 ).fetchone()
                 if row is None:
+                    self._misses += 1
                     return None
                 payload_json, created_at = row[0], float(row[1])
                 if now - created_at > self._ttl_sec:
                     conn.execute("DELETE FROM transcript_cache WHERE cache_key = ?", (key,))
                     conn.commit()
+                    self._misses += 1
                     return None
                 parsed = CachedTranscription.from_dict(json.loads(payload_json))
                 if parsed is None:
                     conn.execute("DELETE FROM transcript_cache WHERE cache_key = ?", (key,))
                     conn.commit()
+                    self._misses += 1
                     return None
                 conn.execute(
                     "UPDATE transcript_cache SET last_accessed = ? WHERE cache_key = ?",
@@ -299,8 +349,10 @@ class TranscriptCache:
                 )
                 conn.commit()
                 self._put_lru_locked(key, parsed, created_at)
+                self._hits += 1
                 return parsed
             except Exception as exc:
+                self._misses += 1
                 logger.warning(f"[HearVoice] 读取 SQLite 转写缓存失败: {type(exc).__name__}")
                 return None
 
@@ -357,9 +409,11 @@ class TranscriptCache:
                 created_at, entry = hit
                 if now - created_at <= self._ttl_sec:
                     self._lru.move_to_end(key)
+                    self._hits += 1
                     return entry
                 self._lru.pop(key, None)
             if not self._persist_sqlite or self._sqlite_failed:
+                self._misses += 1
                 return None
 
         return await asyncio.to_thread(self.get_sync, key)
@@ -374,6 +428,35 @@ class TranscriptCache:
                 self._put_lru_locked(key, entry, now)
             return
         await asyncio.to_thread(self.put_sync, key, entry)
+
+    def clear_sync(self) -> int:
+        """Synchronously clear both L1 in-memory LRU and L2 SQLite cache entries."""
+        with self._lock:
+            mem_cleared = len(self._lru)
+            self._lru.clear()
+            db_cleared = 0
+            conn = self._conn
+            if conn is None and self._persist_sqlite_requested and not self._sqlite_failed:
+                target_path = self._db_path or resolve_default_cache_db_path()
+                if target_path and target_path != ":memory:" and os.path.isfile(target_path):
+                    prev_persist = self._persist_sqlite
+                    self._persist_sqlite = True
+                    try:
+                        conn = self._ensure_conn_locked()
+                    finally:
+                        self._persist_sqlite = prev_persist
+            if conn is not None:
+                try:
+                    cur = conn.execute("DELETE FROM transcript_cache")
+                    conn.commit()
+                    db_cleared = int(cur.rowcount) if cur.rowcount and cur.rowcount > 0 else 0
+                except Exception as exc:
+                    logger.warning(f"[HearVoice] 清空 SQLite 转写缓存失败: {type(exc).__name__}")
+            return max(mem_cleared, db_cleared)
+
+    async def clear(self) -> int:
+        """Async clear offloading SQLite deletion to a worker thread."""
+        return await asyncio.to_thread(self.clear_sync)
 
     def close_sync(self) -> None:
         with self._lock:

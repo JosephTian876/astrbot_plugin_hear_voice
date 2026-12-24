@@ -333,6 +333,11 @@ class HearVoicePipeline:
         self._pending_stage2: OrderedDict[tuple[str, str], list[_PendingStage2Cue]] = OrderedDict()
         self._next_cue_id = 0
 
+    def apply_config(self, cfg: HearVoiceConfig) -> None:
+        """Hot-update runtime configuration for both pipeline stages and underlying engine."""
+        self.cfg = cfg
+        self.engine.apply_config(cfg)
+
     def _stage2_session_key(self, event: Any) -> tuple[str, str]:
         origin = str(getattr(event, "unified_msg_origin", "") or "").strip()
         sender_id = _get_sender_id(event)

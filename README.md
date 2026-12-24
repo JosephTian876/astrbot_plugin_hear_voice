@@ -48,6 +48,7 @@ astrbot_plugin_hear_voice/
 │   ├── engine.py                # 统一 SttEndpointSpec、引擎自动判定、共享 HTTP 重试传输层、Whisper 与主备切换引擎
 │   ├── hook_pipeline.py         # 两阶段非抢答核心管线、防抖声学保留、多语音去重、双前缀契约导出与 KV-Cache 安全清理
 │   ├── transcript_cache.py      # SHA-256 内存 LRU + 本地 SQLite 持久化转写缓存（重复/引用语音 0ms 命中）
+│   ├── cep_bridge.py            # MIT-safe CEP v2 通用能力面板与 audio.transcribe 服务桥接（独立运行自动静默跳过）
 │   └── stt_provider.py          # 可选 hear_voice_stt ProviderType.SPEECH_TO_TEXT 适配器（委托统一主备引擎）
 └── tests/                       # 全量离线单元测试与契约验证套件
 ```

@@ -428,22 +428,16 @@ async def test_onebot_get_record_and_get_file_fallbacks():
         assert res3 is not None and res3.mime_type == "audio/mpeg"
 
 
-def test_cleanup_temp_files_only_removes_hvstt_prefix():
-    tmp_dir = tempfile.gettempdir()
-    own_path = Path(tmp_dir) / f"hvstt_test_{os.getpid()}.tmp"
-    other_path = Path(tmp_dir) / f"unrelated_test_{os.getpid()}.tmp"
+def test_cleanup_temp_files_only_removes_hvstt_prefix(tmp_path, monkeypatch):
+    monkeypatch.setattr("hear_voice.audio_resolver._temp_dirs_set", lambda: {str(tmp_path)})
+    own_path = tmp_path / f"hvstt_test_{os.getpid()}.tmp"
+    other_path = tmp_path / f"unrelated_test_{os.getpid()}.tmp"
     own_path.write_bytes(b"123")
     other_path.write_bytes(b"456")
-    try:
-        removed = cleanup_temp_files(older_than_sec=0)
-        assert removed >= 1
-        assert not own_path.exists()
-        assert other_path.exists()
-    finally:
-        if own_path.exists():
-            own_path.unlink()
-        if other_path.exists():
-            other_path.unlink()
+    removed = cleanup_temp_files(older_than_sec=0)
+    assert removed == 1
+    assert not own_path.exists()
+    assert other_path.exists()
 
 
 @pytest.mark.asyncio

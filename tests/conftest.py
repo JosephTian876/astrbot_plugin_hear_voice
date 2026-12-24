@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 import struct
 import sys
+import tempfile
 import types
 import wave
 from dataclasses import dataclass, field
@@ -238,6 +240,21 @@ class FakeContext:
     async def send_message(self, session: Any, message_chain: Any) -> bool:
         self.sent_messages.append((session, message_chain))
         return True
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _isolate_xdist_worker_tempdir(tmp_path_factory: pytest.TempPathFactory):
+    """Give each pytest-xdist worker its own tempdir so hvstt_* cleanups never race."""
+    if not os.environ.get("PYTEST_XDIST_WORKER"):
+        yield
+        return
+    prev_tempdir = tempfile.tempdir
+    worker_tmp = tmp_path_factory.mktemp("hv_worker_tmp")
+    tempfile.tempdir = str(worker_tmp)
+    try:
+        yield
+    finally:
+        tempfile.tempdir = prev_tempdir
 
 
 @pytest.fixture
