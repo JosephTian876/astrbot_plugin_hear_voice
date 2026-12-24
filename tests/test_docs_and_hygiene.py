@@ -22,7 +22,7 @@ def test_metadata_yaml_and_versions_stay_in_sync():
     assert meta["name"] == "astrbot_plugin_hear_voice"
     assert meta["display_name"] == "我听得见语音"
     assert meta["repo"] == "https://github.com/JosephTian876/astrbot_plugin_hear_voice"
-    assert meta["version"] == "0.2.0"
+    assert meta["version"] == "0.3.0"
     assert re.fullmatch(r"\d+\.\d+\.\d+", str(meta["version"]))
     assert f"当前版本 **{meta['version']}**" in readme
     assert f"## {meta['version']}" in changelog

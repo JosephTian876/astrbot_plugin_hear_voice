@@ -10,7 +10,7 @@ description: |
   - 阶段 2（on_llm_request，priority=300000）：当 Gemini rich 模式输出 6 项声学/情绪分析时，通过临时 TextPart(mark_as_temp()) 注入本轮 LLM 请求而不污染聊天与记忆持久化；当最终命中 DeepSeek ASR / OpenAI Whisper 纯转写引擎时，仅输出干净纯原话（不编造 6 项声学模板，也不注入空分析块）；同时清理冗余的 `[Audio Attachment: ...]` 与 `audio_urls`，避免非音频对话模型报错或双倍计费。
   - 静默放行默认失败策略：默认 `on_stt_fail="pass"`，识别失败仅记录脱敏告警日志并静默放行后续插件，绝不向 QQ 群/私聊发送报错刷屏。
   - 支持直接复用 AstrBot 已配置 Provider（provider_id / fallback_provider_id）或独立配置接口，支持 SILK/AMR/WAV/MP3/Ogg Opus 等格式、OneBot get_record/get_file 兜底、SSRF 与本地路径安全校验、并发限流与可选标准 `hear_voice_stt` STTProvider 适配。
-version: 0.2.0
+version: 0.3.0
 author: JosephTian876
 repo: https://github.com/JosephTian876/astrbot_plugin_hear_voice
 short_desc: Gemini 多模态主/备 + DeepSeek 官方 ASR 主/备 + 非抢答双阶段语音理解，静默放行默认失败策略

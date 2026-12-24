@@ -150,7 +150,7 @@ def _read_plugin_version() -> str:
                 return match.group(1).strip()[:32]
     except Exception:
         pass
-    return "0.2.0"
+    return "0.3.0"
 
 
 PLUGIN_VERSION = _read_plugin_version()
