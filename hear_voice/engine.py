@@ -11,12 +11,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 
-try:
-    from astrbot.api import logger
-except ImportError:  # pragma: no cover - standalone import fallback
-    import logging
-
-    logger = logging.getLogger("astrbot_plugin_hear_voice")
+from astrbot.api import logger
 
 from .audio_resolver import (
     ResolvedAudio,

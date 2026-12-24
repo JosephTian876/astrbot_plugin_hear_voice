@@ -3,7 +3,11 @@
 ## 0.3.0
 
 ### 新增
-- 新增可选 **CEP v2 通用能力面板与 `audio.transcribe` 服务桥接 (`hear_voice/cep_bridge.py`)**：按需对接「我会永远陪着你」陪伴小屋 `understanding.voice` / `models.voice` 能力槽位，提供主备通道状态体检、转写缓存清理与安全设置热更新（绝不暴露密钥或本机原始路径）；未安装陪伴插件时自动静默降级，零额外依赖。
+- 新增可选 **CEP v2 通用能力面板与 `audio.transcribe` 服务桥接 (`hear_voice/cep_bridge.py`)**：按需对接「我会永远陪着你」陪伴小屋第 7 Tab「语音理解」（`understanding.voice`）与语音模型卡（`models.voice`）能力槽位，提供主备通道状态体检、9 项安全配置热更新与转写缓存清理（绝不暴露密钥或本机原始路径）；未安装陪伴插件时自动静默降级，零额外依赖。
+- 新增高清系统架构总览图 (`docs/architecture.png`) 并同步更新 `README.md`。
+
+### 修复与合规
+- **AstrBot 插件市场日志规范合规**：清理全部 6 个内部模块（`audio_resolver.py`、`cep_bridge.py`、`engine.py`、`hook_pipeline.py`、`stt_provider.py`、`transcript_cache.py`）中的 `import logging` / `logging.getLogger` 回退分支，全仓库生产代码严格统一使用 `from astrbot.api import logger`，并在 `tests/test_docs_and_hygiene.py` 新增 AST 静态合规护栏测试。
 
 ## 0.2.0
 

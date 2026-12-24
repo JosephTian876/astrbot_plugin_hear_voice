@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from pathlib import Path
@@ -133,3 +134,37 @@ def test_repo_contains_no_hardcoded_secrets_or_local_paths():
         for pat in forbidden_patterns:
             match = pat.search(content)
             assert match is None, f"Forbidden pattern {pat.pattern} found in {path}: {match.group(0)}"
+
+
+def test_astrbot_cloud_logging_and_static_compliance():
+    """Enforce AstrBot Cloud static checks: logger MUST come exclusively from astrbot.api."""
+    prod_files = [
+        REPO / "main.py",
+        *sorted((REPO / "hear_voice").glob("*.py")),
+    ]
+    for path in prod_files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "logging" and not alias.name.startswith("logging."), (
+                        f"Forbidden stdlib logging import in {path}:{node.lineno}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert mod != "logging" and not mod.startswith("logging."), (
+                    f"Forbidden stdlib logging import in {path}:{node.lineno}"
+                )
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name):
+                    assert node.func.id != "print", (
+                        f"Forbidden print() call in {path}:{node.lineno}"
+                    )
+                elif isinstance(node.func, ast.Attribute):
+                    assert node.func.attr != "getLogger", (
+                        f"Forbidden getLogger() call in {path}:{node.lineno}"
+                    )
+            elif isinstance(node, ast.FunctionDef):
+                assert node.name != "__del__", (
+                    f"Forbidden __del__ method in {path}:{node.lineno}"
+                )

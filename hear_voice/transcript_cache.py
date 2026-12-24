@@ -13,12 +13,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-try:
-    from astrbot.api import logger
-except ImportError:  # pragma: no cover - standalone import fallback
-    import logging
-
-    logger = logging.getLogger("astrbot_plugin_hear_voice")
+from astrbot.api import logger
 
 from .normalize import RichSTTResult
 

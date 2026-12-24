@@ -23,12 +23,7 @@ from urllib.request import url2pathname
 import aiohttp
 from aiohttp.abc import AbstractResolver
 
-try:
-    from astrbot.api import logger
-except ImportError:  # pragma: no cover - standalone import fallback
-    import logging
-
-    logger = logging.getLogger("astrbot_plugin_hear_voice")
+from astrbot.api import logger
 
 from .config import HearVoiceConfig, redact_url
 

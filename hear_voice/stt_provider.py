@@ -11,12 +11,7 @@ from .engine import HearVoiceEngine
 ADAPTER_TYPE_NAME = "hear_voice_stt"
 ADAPTER_DISPLAY_NAME = "HearVoice Multi-Engine STT"
 
-try:
-    from astrbot.api import logger
-except ImportError:  # pragma: no cover
-    import logging
-
-    logger = logging.getLogger("astrbot_plugin_hear_voice")
+from astrbot.api import logger
 
 try:
     from astrbot.core.provider.entities import ProviderType

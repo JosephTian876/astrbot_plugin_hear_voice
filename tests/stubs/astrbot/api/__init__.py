@@ -19,6 +19,9 @@ class _Logger:
     def error(self, msg, *args, **kwargs):
         self._log.error(msg, *args, **kwargs)
 
+    def exception(self, msg, *args, **kwargs):
+        self._log.exception(msg, *args, **kwargs)
+
 
 AstrBotConfig = dict
 logger = _Logger()
