@@ -657,8 +657,14 @@ class HearVoicePipeline:
             return True, "group_probability_hit"
         return False, "group_probability_miss"
 
-    async def _send_notify_pass_message(self, event: Any, text: str) -> tuple[bool, Any | None]:
-        """Deliver a fail-open notice without setting ``_has_send_oper`` when ``send_message`` works."""
+    async def _send_notify_pass_message(
+        self,
+        event: Any,
+        text: str,
+        *,
+        label: str = "notify_pass",
+    ) -> tuple[bool, Any | None]:
+        """Deliver a sideband notice without setting ``_has_send_oper`` when ``send_message`` works."""
         chain = MessageChain().message(text)
         origin = str(getattr(event, "unified_msg_origin", "") or "").strip()
         send_msg = getattr(self.context, "send_message", None)
@@ -669,11 +675,17 @@ class HearVoicePipeline:
                     sent = await sent
                 if sent is not False:
                     return True, None
-                logger.warning("[HearVoice] notify_pass context.send_message 返回 False，尝试回退 event.send")
+                logger.warning(f"[HearVoice] {label} context.send_message 返回 False")
             except Exception as exc:
                 logger.warning(
-                    f"[HearVoice] notify_pass context.send_message 失败，尝试回退 event.send: {type(exc).__name__}"
+                    f"[HearVoice] {label} context.send_message 失败: {type(exc).__name__}"
                 )
+
+        if bool(getattr(event, "is_at_or_wake_command", False)):
+            logger.warning(
+                f"[HearVoice] {label} context.send_message 不可用且当前为已唤醒消息，跳过回退发送以避免吞掉 LLM 回复"
+            )
+            return False, None
 
         ev_send = getattr(event, "send", None)
         if callable(ev_send):
@@ -683,7 +695,7 @@ class HearVoicePipeline:
                     await res
                 return True, None
             except Exception as exc:
-                logger.warning(f"[HearVoice] notify_pass 回退 event.send 失败: {type(exc).__name__}")
+                logger.warning(f"[HearVoice] {label} 回退 event.send 失败: {type(exc).__name__}")
                 return False, None
 
         plain_fn = getattr(event, "plain_result", None)
@@ -951,8 +963,14 @@ class HearVoicePipeline:
                 f"elapsed_ms={elapsed_ms}"
             )
 
-            if self.cfg.show_transcript:
-                yield event.plain_result(f"📝 识别结果：{plain_transcript_only}")
+            if self.cfg.show_transcript and plain_transcript_only:
+                _sent, maybe_transcript_result = await self._send_notify_pass_message(
+                    event,
+                    f"📝 识别结果：{plain_transcript_only}",
+                    label="show_transcript",
+                )
+                if maybe_transcript_result is not None:
+                    yield maybe_transcript_result
         except Exception as exc:
             logger.error(f"[HearVoice] 阶段 1 处理异常: {type(exc).__name__}: {exc}")
 

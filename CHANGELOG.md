@@ -8,6 +8,7 @@
 
 ### 修复与合规
 - **AstrBot 插件市场日志规范合规**：清理全部 6 个内部模块（`audio_resolver.py`、`cep_bridge.py`、`engine.py`、`hook_pipeline.py`、`stt_provider.py`、`transcript_cache.py`）中的 `import logging` / `logging.getLogger` 回退分支，全仓库生产代码严格统一使用 `from astrbot.api import logger`，并在 `tests/test_docs_and_hygiene.py` 新增 AST 静态合规护栏测试。
+- **非阻塞转写回显（`show_transcript=True`）**：将转写回显提示改为经由 `_send_notify_pass_message()`（`context.send_message` 旁路发送），不再 `yield event.plain_result(...)`，保持 `event._has_send_oper`、`event.response_handled`、`event._result` 与 `event.is_stopped()` 全程未污染，确保开启 `show_transcript` 时 AstrBot 原生核心 LLM 与 `private_companion` 均可正常回复；当 `context.send_message` 不可用时仅对非唤醒消息执行安全回退，绝不吞掉显式 `@Bot` 轮次。
 
 ## 0.2.0
 

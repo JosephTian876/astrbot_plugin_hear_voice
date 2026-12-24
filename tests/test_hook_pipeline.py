@@ -716,3 +716,219 @@ async def test_production_info_summary_logged_redacted_when_debug_mode_false(cap
     assert "count=1" in qline
     assert secret_transcript not in qline
     await pipe.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_show_transcript_sends_sideband_without_swallowing_core_llm_or_companion():
+    ctx = _make_ctx()
+    cfg = HearVoiceConfig.from_mapping(
+        {
+            "provider_id": "AlmoonsGemini-1",
+            "output_mode": "simple",
+            "show_transcript": True,
+            "temp_cleanup_interval_sec": 0,
+        }
+    )
+    pipe = HearVoicePipeline(ctx, cfg, client=_StubClient("圣诞快乐呀"))
+    rec = Record(file=make_data_uri_wav())
+    ev = FakeEvent(
+        messages=[rec],
+        group_id="55555",
+        sender_id="10001",
+        is_at_or_wake_command=True,
+    )
+
+    yielded = await _collect_stage1(pipe, ev)
+
+    assert yielded == []
+    assert len(ctx.sent_messages) == 1
+    session, chain = ctx.sent_messages[0]
+    assert session == ev.unified_msg_origin
+    assert len(chain.chain) == 1
+    assert chain.chain[0].text == "📝 识别结果：圣诞快乐呀"
+    assert ev.sent_chains == []
+    assert ev._has_send_oper is False
+    assert ev.response_handled is False
+    assert ev._result is None
+    assert ev.get_result() is None
+    assert ev.is_stopped() is False
+    assert ev.call_llm is False
+    assert ev.requested_llm is False
+    assert ev.get_extra(EXTRA_HEAR_VOICE_DONE) is True
+    assert ev.get_extra(EXTRA_HEAR_VOICE_NON_HIJACKING) is True
+    assert ev.get_extra(EXTRA_HEAR_VOICE_HIJACKED) is False
+    assert ev.get_extra(EXTRA_HEAR_VOICE_NOTIFY_ONLY_SENT) is None
+    assert ev.message_str == "[语音消息]: 圣诞快乐呀"
+    assert ev.message_obj.message[0] is rec
+
+    # Native AstrBot Core ProcessStage gate MUST stay open for this woken turn.
+    core_llm_can_run = (
+        not ev._has_send_oper
+        and not ev.response_handled
+        and ev.is_at_or_wake_command
+        and not ev.call_llm
+        and ((ev.get_result() and not ev.is_stopped()) or not ev.get_result())
+    )
+    assert core_llm_can_run is True
+    await pipe.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_show_transcript_fallback_guards_woken_turns_and_allows_unwoken_fallback():
+    # 1) Explicit @Bot / woken turn when context.send_message is unavailable, returns False, or raises:
+    #    MUST NOT fall back to event.send() or yield plain_result() (never swallow Core LLM).
+    for ctx_broken in (
+        types.SimpleNamespace(get_provider_by_id=lambda pid: FakeChatProvider()),
+        types.SimpleNamespace(
+            get_provider_by_id=lambda pid: FakeChatProvider(),
+            send_message=AsyncMock(return_value=False),
+        ),
+        types.SimpleNamespace(
+            get_provider_by_id=lambda pid: FakeChatProvider(),
+            send_message=AsyncMock(side_effect=RuntimeError("passive only platform")),
+        ),
+    ):
+        pipe = HearVoicePipeline(
+            ctx_broken,
+            HearVoiceConfig.from_mapping(
+                {
+                    "provider_id": "AlmoonsGemini-1",
+                    "output_mode": "simple",
+                    "show_transcript": True,
+                    "temp_cleanup_interval_sec": 0,
+                }
+            ),
+            client=_StubClient("帮我看下这个"),
+        )
+        ev_woken = FakeEvent(
+            messages=[Record(file=make_data_uri_wav())],
+            group_id="55555",
+            is_at_or_wake_command=True,
+        )
+        yielded = await _collect_stage1(pipe, ev_woken)
+        assert yielded == []
+        assert ev_woken.sent_chains == []
+        assert ev_woken._has_send_oper is False
+        assert ev_woken.response_handled is False
+        assert ev_woken._result is None
+        assert ev_woken.is_stopped() is False
+        assert ev_woken.message_str == "[语音消息]: 帮我看下这个"
+        assert ev_woken.get_extra(EXTRA_HEAR_VOICE_DONE) is True
+        await pipe.shutdown()
+
+    # 2) Unwoken turn when context.send_message returns False -> safe single fallback to event.send
+    ctx_false = _make_ctx()
+    ctx_false.send_message = AsyncMock(return_value=False)  # type: ignore[method-assign]
+    pipe_fb_send = HearVoicePipeline(
+        ctx_false,
+        HearVoiceConfig.from_mapping(
+            {
+                "provider_id": "AlmoonsGemini-1",
+                "output_mode": "simple",
+                "show_transcript": True,
+                "temp_cleanup_interval_sec": 0,
+            }
+        ),
+        client=_StubClient("路过说一句"),
+    )
+    ev_unwoken = FakeEvent(
+        messages=[Record(file=make_data_uri_wav())],
+        group_id="55555",
+        is_at_or_wake_command=False,
+    )
+    yielded_send = await _collect_stage1(pipe_fb_send, ev_unwoken)
+    assert yielded_send == []
+    assert len(ev_unwoken.sent_chains) == 1
+    assert ev_unwoken.sent_chains[0].chain[0].text == "📝 识别结果：路过说一句"
+    assert ev_unwoken.is_stopped() is False
+    await pipe_fb_send.shutdown()
+
+    # 3) Unwoken turn when both context.send_message AND event.send are unavailable -> safe single yield
+    ctx_no_send = types.SimpleNamespace(get_provider_by_id=lambda pid: FakeChatProvider())
+    pipe_fb_yield = HearVoicePipeline(
+        ctx_no_send,
+        HearVoiceConfig.from_mapping(
+            {
+                "provider_id": "AlmoonsGemini-1",
+                "output_mode": "simple",
+                "show_transcript": True,
+                "temp_cleanup_interval_sec": 0,
+            }
+        ),
+        client=_StubClient("仅支持被动回复"),
+    )
+    ev_passive = FakeEvent(
+        messages=[Record(file=make_data_uri_wav())],
+        group_id="55555",
+        is_at_or_wake_command=False,
+    )
+    ev_passive.send = None  # type: ignore[method-assign]
+    yielded_plain = await _collect_stage1(pipe_fb_yield, ev_passive)
+    assert len(yielded_plain) == 1
+    assert yielded_plain[0].text == "📝 识别结果：仅支持被动回复"
+    assert ev_passive.is_stopped() is False
+    await pipe_fb_yield.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_show_transcript_false_default_sends_nothing():
+    ctx = _make_ctx()
+    cfg = HearVoiceConfig.from_mapping(
+        {
+            "provider_id": "AlmoonsGemini-1",
+            "output_mode": "simple",
+            "temp_cleanup_interval_sec": 0,
+        }
+    )
+    assert cfg.show_transcript is False
+    pipe = HearVoicePipeline(ctx, cfg, client=_StubClient("默认不回显"))
+    ev = FakeEvent(
+        messages=[Record(file=make_data_uri_wav())],
+        group_id="55555",
+        is_at_or_wake_command=True,
+    )
+
+    yielded = await _collect_stage1(pipe, ev)
+    assert yielded == []
+    assert ctx.sent_messages == []
+    assert ev.sent_chains == []
+    assert ev._has_send_oper is False
+    assert ev.response_handled is False
+    assert ev._result is None
+    assert ev.is_stopped() is False
+    assert ev.message_str == "[语音消息]: 默认不回显"
+    await pipe.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_notify_pass_never_swallows_woken_turn_when_send_message_unavailable():
+    ctx_no_send = types.SimpleNamespace(get_provider_by_id=lambda pid: FakeChatProvider())
+    pipe = HearVoicePipeline(
+        ctx_no_send,
+        HearVoiceConfig.from_mapping(
+            {
+                "provider_id": "AlmoonsGemini-1",
+                "enable_fallback": False,
+                "on_stt_fail": "notify_pass",
+                "temp_cleanup_interval_sec": 0,
+            }
+        ),
+        client=_StubClient(fail=True),
+    )
+    ev = FakeEvent(
+        messages=[Record(file=make_data_uri_wav())],
+        group_id="55555",
+        is_at_or_wake_command=True,
+    )
+    yielded = await _collect_stage1(pipe, ev)
+    assert yielded == []
+    assert ev.sent_chains == []
+    assert ev._has_send_oper is False
+    assert ev.response_handled is False
+    assert ev._result is None
+    assert ev.is_stopped() is False
+    assert ev.get_extra(EXTRA_HEAR_VOICE_STATUS) == "failed"
+    assert ev.get_extra(EXTRA_HEAR_VOICE_NON_HIJACKING) is True
+    assert ev.get_extra(EXTRA_HEAR_VOICE_HIJACKED) is False
+    assert ev.get_extra(EXTRA_HEAR_VOICE_NOTIFY_ONLY_SENT) is None
+    await pipe.shutdown()

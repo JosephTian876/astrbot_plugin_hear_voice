@@ -118,6 +118,7 @@ class FakeEvent:
         platform_name: str = "aiocqhttp",
         raw_message: dict[str, Any] | None = None,
         bot: Any = None,
+        is_at_or_wake_command: bool = False,
     ) -> None:
         self.message_str = message_str
         msg_type = "GroupMessage" if group_id else "FriendMessage"
@@ -140,6 +141,9 @@ class FakeEvent:
         self.stopped = False
         self.requested_llm = False
         self._has_send_oper = False
+        self.response_handled = False
+        self._result: Any = None
+        self.is_at_or_wake_command = is_at_or_wake_command
         self.sent_chains: list[Any] = []
 
     def get_messages(self) -> list[Any]:
@@ -175,6 +179,9 @@ class FakeEvent:
     def is_stopped(self) -> bool:
         return self.stopped
 
+    def get_result(self) -> Any:
+        return self._result
+
     def should_call_llm(self, val: bool) -> None:
         self.call_llm = val
         self.should_call_llm_calls.append(val)
@@ -185,6 +192,7 @@ class FakeEvent:
     async def send(self, message: Any) -> None:
         self.sent_chains.append(message)
         self._has_send_oper = True
+        self.response_handled = True
 
     def request_llm(self, **kwargs: Any) -> Any:  # pragma: no cover - must never be called
         self.requested_llm = True
