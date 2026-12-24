@@ -672,19 +672,38 @@ async def test_multi_voice_dedup_with_private_companion_and_debounce_stage2_pres
         }
     )
 
-    responses = [
-        "1) 原话转写：早上好呀\n2) 语气/情绪：明快开心\n3) 说话人/音色：女声\n4) 语速/停顿：轻快\n5) 环境音：安静\n6) 大意总结：打招呼。",
-        "1) 原话转写：中午吃拉面吗\n2) 语气/情绪：期待\n3) 说话人/音色：女声\n4) 语速/停顿：自然\n5) 环境音：安静\n6) 大意总结：约吃拉面。",
-    ]
+    wav_1_sha = compute_audio_sha256(make_wav_bytes(duration_ms=80))
+    wav_2_sha = compute_audio_sha256(make_wav_bytes(duration_ms=100))
+    wav_3_sha = compute_audio_sha256(make_wav_bytes(duration_ms=140))
 
-    class _SeqClient:
+    responses_by_sha256 = {
+        wav_1_sha: (
+            "1) 原话转写：早上好呀\n2) 语气/情绪：明快开心\n3) 说话人/音色：女声\n"
+            "4) 语速/停顿：轻快\n5) 环境音：安静\n6) 大意总结：打招呼。"
+        ),
+        wav_2_sha: (
+            "1) 原话转写：中午吃拉面吗\n2) 语气/情绪：期待\n3) 说话人/音色：女声\n"
+            "4) 语速/停顿：自然\n5) 环境音：安静\n6) 大意总结：约吃拉面。"
+        ),
+        wav_3_sha: (
+            "1) 原话转写：下班一起去看海吧\n2) 语气/情绪：温柔期待\n3) 说话人/音色：女声\n"
+            "4) 语速/停顿：放缓\n5) 环境音：海风轻拂\n6) 大意总结：约下班看海。"
+        ),
+    }
+
+    class _KeyedClient:
         async def transcribe_with_error(self, audio, *, instruction: str, endpoint) -> tuple[str, str]:
-            return responses.pop(0), ""
+            sha = audio.get_sha256()
+            if sha == wav_1_sha:
+                # Delay attachment 1 so attachment 2 completes first under asyncio.gather,
+                # verifying deterministic attachment-order transcript assembly.
+                await asyncio.sleep(0.01)
+            return responses_by_sha256[sha], ""
 
         async def close(self) -> None:
             return None
 
-    pipe = HearVoicePipeline(ctx, cfg, client=_SeqClient())
+    pipe = HearVoicePipeline(ctx, cfg, client=_KeyedClient())
 
     # 1) Multi-voice duplicate injection prevention with private_companion
     ev_multi = FakeEvent(
@@ -719,10 +738,6 @@ async def test_multi_voice_dedup_with_private_companion_and_debounce_stage2_pres
     assert req.contexts == hist_snapshot
 
     # 2) Debounce merge: Voice Event A followed by Text Event B preserves Stage 2 acoustic cues!
-    responses.append(
-        "1) 原话转写：下班一起去看海吧\n2) 语气/情绪：温柔期待\n3) 说话人/音色：女声\n"
-        "4) 语速/停顿：放缓\n5) 环境音：海风轻拂\n6) 大意总结：约下班看海。"
-    )
     ev_voice_a = FakeEvent(
         messages=[Record(file=make_data_uri_wav(duration_ms=140))],
         group_id="777",
