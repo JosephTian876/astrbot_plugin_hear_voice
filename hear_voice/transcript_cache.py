@@ -13,7 +13,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from astrbot.api import logger
+from ._log import logger
 
 from .normalize import RichSTTResult
 
@@ -49,24 +49,28 @@ def build_transcript_cache_key(
 
 
 def resolve_default_cache_db_path() -> str:
-    """Resolve persistent SQLite path inside AstrBot data dir when running under AstrBot.
+    """Resolve persistent SQLite path via ``StarTools.get_data_dir()`` with standalone fallback.
 
-    Returns ``""`` when AstrBot's runtime path helper is unavailable (e.g., offline
-    unit tests) so standalone test runs stay in-memory and never pollute the repo tree.
+    Resolution order:
+    1. AstrBot official ``StarTools.get_data_dir("astrbot_plugin_hear_voice")``;
+    2. Standalone environment variable ``HEAR_VOICE_DATA_DIR`` (for non-AstrBot runtimes);
+    3. ``""`` (pure in-memory LRU mode so offline tests never pollute the repo tree).
     """
     try:
-        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+        from astrbot.api.star import StarTools
 
-        base = str(get_astrbot_data_path() or "").strip()
-        if base:
-            return os.path.join(
-                os.path.realpath(base),
-                "plugin_data",
-                "astrbot_plugin_hear_voice",
-                "transcript_cache.sqlite3",
-            )
+        getter = getattr(StarTools, "get_data_dir", None)
+        if callable(getter):
+            data_dir = getter("astrbot_plugin_hear_voice")
+            base = str(data_dir or "").strip()
+            if base:
+                return os.path.join(os.path.realpath(base), "transcript_cache.sqlite3")
     except Exception:
         pass
+
+    standalone_dir = str(os.environ.get("HEAR_VOICE_DATA_DIR", "") or "").strip()
+    if standalone_dir:
+        return os.path.join(os.path.realpath(standalone_dir), "transcript_cache.sqlite3")
     return ""
 
 
@@ -245,6 +249,10 @@ class TranscriptCache:
                 "sqlite_active": sqlite_active,
                 "persist_sqlite": self._persist_sqlite,
             }
+
+    async def stats_async(self) -> dict[str, Any]:
+        """Async wrapper around ``stats()`` offloading SQLite COUNT queries off the event loop."""
+        return await asyncio.to_thread(self.stats)
 
     def _ensure_conn_locked(self) -> sqlite3.Connection | None:
         if not self._persist_sqlite or self._sqlite_failed:

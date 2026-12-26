@@ -477,7 +477,7 @@ async def test_get_status_kpis_badges_and_zero_secret_sanitization(tmp_path):
     status = await plugin.cep_bridge.get_status()
     assert status["schema"] == CAPABILITY_STATUS_SCHEMA
     assert status["state"] == "ready"
-    assert status["version"] == "0.3.1"
+    assert status["version"] == "0.4.0"
     assert len(status["metrics"]) == 4
     metric_labels = [m["label"] for m in status["metrics"]]
     assert metric_labels == ["识别通道", "输出与思考", "转写缓存", "解码与并发"]
@@ -537,7 +537,7 @@ async def test_get_status_kpis_badges_and_zero_secret_sanitization(tmp_path):
 def test_settings_schema_strict_9_safe_keys_and_defaults():
     schema = build_settings_schema()
     keys = [item["key"] for item in schema]
-    assert len(keys) == 9
+    assert len(keys) == 10
     assert set(keys) == SAFE_SETTING_KEYS
 
     by_key = {item["key"]: item for item in schema}
@@ -796,6 +796,7 @@ async def test_audio_transcribe_service_rich_cache_failover_file_and_guards(tmp_
         "transcript",
         "rich_text",
         "emotion",
+        "emotion_tag",
         "speaker",
         "speed",
         "ambient",

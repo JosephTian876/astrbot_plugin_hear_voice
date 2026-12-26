@@ -384,6 +384,7 @@ class HearVoiceConfig:
 
     # Output & normalization
     output_mode: str = "rich"
+    inline_emotion_tag: bool = False
     thinking_effort: str = "follow"
     enable_model_normalize: bool = False
     enable_transcript_clean: bool = True
@@ -425,6 +426,7 @@ class HearVoiceConfig:
     stt_max_concurrency: int = 3
     max_audio_mb: int = 20
     timeout_sec: int = 120
+    cep_transcribe_timeout_sec: int = 45
     retry_times: int = 2
     voice_file_wait_sec: int = 5
     ffmpeg_path: str = ""
@@ -569,6 +571,7 @@ class HearVoiceConfig:
             fallback_model=fallback_slot.model,
             fallback_proxy=fallback_slot.proxy,
             output_mode=output_mode,
+            inline_emotion_tag=_coerce_bool(src.get("inline_emotion_tag", False), False),
             thinking_effort=thinking_effort,
             enable_model_normalize=_coerce_bool(src.get("enable_model_normalize", False), False),
             enable_transcript_clean=_coerce_bool(src.get("enable_transcript_clean", True), True),
@@ -660,6 +663,14 @@ class HearVoiceConfig:
                 min_value=5,
                 max_value=600,
                 name="timeout_sec",
+                notices=notices,
+            ),
+            cep_transcribe_timeout_sec=_coerce_int(
+                src.get("cep_transcribe_timeout_sec", 45),
+                45,
+                min_value=10,
+                max_value=180,
+                name="cep_transcribe_timeout_sec",
                 notices=notices,
             ),
             retry_times=_coerce_int(

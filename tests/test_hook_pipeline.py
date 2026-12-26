@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import types
 from typing import Any
 from unittest.mock import AsyncMock
@@ -47,7 +46,14 @@ from hear_voice.hook_pipeline import (
     EXTRA_STT_TRANSCRIPT,
     HearVoicePipeline,
 )
-from tests.conftest import FakeChatProvider, FakeContext, FakeEvent, make_data_uri_wav
+from tests.conftest import (
+    LOG_INFO,
+    LOG_WARNING,
+    FakeChatProvider,
+    FakeContext,
+    FakeEvent,
+    make_data_uri_wav,
+)
 
 RICH_SAMPLE = (
     "1) 原话转写：别生气啦，晚上一起去吃拉面嘛。\n"
@@ -314,7 +320,7 @@ async def test_default_on_stt_fail_pass_is_silent_zero_qq_messages_and_logs_reda
     pipe = HearVoicePipeline(ctx, cfg, client=client)
 
     ev = FakeEvent(messages=[Record(file=make_data_uri_wav())], group_id="777")
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(LOG_WARNING):
         yielded = await _collect_stage1(pipe, ev)
 
     assert yielded == []
@@ -510,7 +516,7 @@ async def test_failure_policies_pass_block_notify_notify_pass(caplog):
             client=client,
         )
         ev = FakeEvent(messages=[Record(file=make_data_uri_wav())])
-        with caplog.at_level(logging.WARNING):
+        with caplog.at_level(LOG_WARNING):
             yielded = await _collect_stage1(pipe, ev)
         assert ev.is_stopped() is expect_stopped, policy
         assert bool(yielded) is expect_yield, policy
@@ -684,10 +690,10 @@ async def test_production_info_summary_logged_redacted_when_debug_mode_false(cap
 
     # Direct voice with debug_mode=False
     ev_direct = FakeEvent(messages=[Record(file=make_data_uri_wav())])
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(LOG_INFO):
         await _collect_stage1(pipe, ev_direct)
 
-    info_lines = [r.message for r in caplog.records if r.levelno == logging.INFO and "语音转写完成" in r.message]
+    info_lines = [r.message for r in caplog.records if r.levelno == LOG_INFO and "语音转写完成" in r.message]
     assert len(info_lines) == 1
     line = info_lines[0]
     assert "[HearVoice] 语音转写完成" in line
@@ -706,10 +712,10 @@ async def test_production_info_summary_logged_redacted_when_debug_mode_false(cap
     caplog.clear()
     quoted_reply = Reply(id="q-99", chain=[Record(file=make_data_uri_wav())])
     ev_quoted = FakeEvent(messages=[quoted_reply, Plain("他说了啥")])
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(LOG_INFO):
         await _collect_stage1(pipe, ev_quoted)
 
-    quoted_lines = [r.message for r in caplog.records if r.levelno == logging.INFO and "语音转写完成" in r.message]
+    quoted_lines = [r.message for r in caplog.records if r.levelno == LOG_INFO and "语音转写完成" in r.message]
     assert len(quoted_lines) == 1
     qline = quoted_lines[0]
     assert "source=quoted" in qline

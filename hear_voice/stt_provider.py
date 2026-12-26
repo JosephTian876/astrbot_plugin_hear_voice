@@ -11,7 +11,7 @@ from .engine import HearVoiceEngine
 ADAPTER_TYPE_NAME = "hear_voice_stt"
 ADAPTER_DISPLAY_NAME = "HearVoice Multi-Engine STT"
 
-from astrbot.api import logger
+from ._log import logger
 
 try:
     from astrbot.core.provider.entities import ProviderType

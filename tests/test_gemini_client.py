@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from typing import Any
 from unittest.mock import patch
 
@@ -22,7 +21,7 @@ from hear_voice.gemini_client import (
     is_unsupported_audio_format_400,
     normalize_gemini_audio_mime,
 )
-from tests.conftest import FakeChatProvider, FakeContext
+from tests.conftest import LOG_WARNING, FakeChatProvider, FakeContext
 
 
 @pytest.mark.asyncio
@@ -294,7 +293,7 @@ async def test_client_logs_non_retryable_4xx_without_retrying_or_leaking_secrets
     audio = ResolvedAudio(
         base64_data="CCCC", mime_type="audio/wav", audio_format="wav", size_bytes=3
     )
-    with caplog.at_level(logging.WARNING), patch("hear_voice.engine.asyncio.sleep", return_value=None):
+    with caplog.at_level(LOG_WARNING), patch("hear_voice.engine.asyncio.sleep", return_value=None):
         out = await client.transcribe(audio, instruction="transcribe", endpoint=ep)
 
     assert out == ""
@@ -303,7 +302,7 @@ async def test_client_logs_non_retryable_4xx_without_retrying_or_leaking_secrets
     assert "INVALID_ARGUMENT" in client.last_error
     assert "The attachment format is not supported" in client.last_error
 
-    warnings = "\n".join(r.message for r in caplog.records if r.levelno >= logging.WARNING)
+    warnings = "\n".join(r.message for r in caplog.records if r.levelno >= LOG_WARNING)
     assert "400" in warnings
     assert "The attachment format is not supported" in warnings
     assert secret_key not in warnings
@@ -353,7 +352,7 @@ async def test_client_redacts_secrets_and_retries_429_5xx_and_200_errors(caplog)
         ],
         rec_401,
     )
-    with caplog.at_level(logging.WARNING), patch("hear_voice.engine.asyncio.sleep", return_value=None):
+    with caplog.at_level(LOG_WARNING), patch("hear_voice.engine.asyncio.sleep", return_value=None):
         out_401 = await client.transcribe(audio, instruction="transcribe", endpoint=ep)
     assert out_401 == ""
     assert len(rec_401) == 1
@@ -375,7 +374,7 @@ async def test_client_redacts_secrets_and_retries_429_5xx_and_200_errors(caplog)
         ],
         rec_retry,
     )
-    with caplog.at_level(logging.WARNING), patch("hear_voice.engine.asyncio.sleep", return_value=None):
+    with caplog.at_level(LOG_WARNING), patch("hear_voice.engine.asyncio.sleep", return_value=None):
         out_retry = await client.transcribe(audio, instruction="transcribe", endpoint=ep)
     assert out_retry == ""
     assert len(rec_retry) == 2
@@ -398,7 +397,7 @@ async def test_client_redacts_secrets_and_retries_429_5xx_and_200_errors(caplog)
         ],
         [],
     )
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(LOG_WARNING):
         assert await client.transcribe(audio, instruction="transcribe", endpoint=ep_gemini) == ""
         assert "wrapped error" in client.last_error
         assert await client.transcribe(audio, instruction="transcribe", endpoint=ep_gemini) == ""

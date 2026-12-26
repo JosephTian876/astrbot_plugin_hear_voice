@@ -11,7 +11,7 @@ import re
 import time
 from typing import Any
 
-from astrbot.api import logger
+from ._log import logger
 
 try:
     from astrbot.api.message_components import Plain
@@ -51,6 +51,7 @@ from .audio_resolver import (
 )
 from .config import HearVoiceConfig, sanitize_error_message
 from .engine import HearVoiceEngine, TranscriptionResult
+from .normalize import build_compact_emotion_tag, format_prefix_with_emotion_tag
 
 # Canonical HearVoice event extra contract constants
 EXTRA_HEAR_VOICE_TRANSCRIPT = "_hear_voice_transcript"
@@ -541,16 +542,26 @@ class HearVoicePipeline:
         lines: list[str] = []
 
         for idx, (_, res) in enumerate(direct_items, 1):
-            if len(direct_items) == 1:
-                lines.append(f"{self.cfg.transcript_prefix}{res.transcript}")
-            else:
-                lines.append(f"[语音消息 {idx}]: {res.transcript}")
+            base_prefix = (
+                self.cfg.transcript_prefix
+                if len(direct_items) == 1
+                else f"[语音消息 {idx}]: "
+            )
+            if self.cfg.inline_emotion_tag and res.is_rich:
+                tag = build_compact_emotion_tag(res.rich_result)
+                base_prefix = format_prefix_with_emotion_tag(base_prefix, tag)
+            lines.append(f"{base_prefix}{res.transcript}")
 
         for idx, (_, res) in enumerate(quoted_items, 1):
-            if len(quoted_items) == 1:
-                lines.append(f"{self.cfg.quoted_transcript_prefix}{res.transcript}")
-            else:
-                lines.append(f"[引用语音消息 {idx}]: {res.transcript}")
+            base_prefix = (
+                self.cfg.quoted_transcript_prefix
+                if len(quoted_items) == 1
+                else f"[引用语音消息 {idx}]: "
+            )
+            if self.cfg.inline_emotion_tag and res.is_rich:
+                tag = build_compact_emotion_tag(res.rich_result)
+                base_prefix = format_prefix_with_emotion_tag(base_prefix, tag)
+            lines.append(f"{base_prefix}{res.transcript}")
 
         return lines
 
@@ -914,6 +925,9 @@ class HearVoicePipeline:
                         "transcript": res.transcript,
                         "rich_text": res.raw_text if res.is_rich else "",
                         "emotion": res.rich_result.emotion if res.is_rich else "",
+                        "emotion_tag": build_compact_emotion_tag(res.rich_result)
+                        if res.is_rich
+                        else "",
                         "speaker": res.rich_result.speaker if res.is_rich else "",
                         "speed": res.rich_result.speed if res.is_rich else "",
                         "ambient": res.rich_result.ambient if res.is_rich else "",

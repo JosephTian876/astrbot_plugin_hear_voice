@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import logging
 import os
 import tempfile
 import types
@@ -33,7 +32,7 @@ from hear_voice.audio_resolver import (
     resolve_voice_audio,
 )
 from hear_voice.config import HearVoiceConfig
-from tests.conftest import FakeEvent, make_mp3_bytes, make_ogg_opus_bytes, make_wav_bytes
+from tests.conftest import LOG_WARNING, FakeEvent, make_mp3_bytes, make_ogg_opus_bytes, make_wav_bytes
 
 
 def test_extract_voice_sources_direct_and_quoted_without_mutating_event():
@@ -128,7 +127,7 @@ async def test_prepare_audio_for_deepseek_wav_ogg_transcode_and_limits(caplog):
         size_bytes=len(long_wav),
         raw_bytes=long_wav,
     )
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(LOG_WARNING):
         prep_long_wav, err_long_wav = await prepare_audio_for_deepseek(long_wav_audio, ffmpeg_path="ffmpeg")
     assert prep_long_wav is None
     assert "120s" in err_long_wav
@@ -143,7 +142,7 @@ async def test_prepare_audio_for_deepseek_wav_ogg_transcode_and_limits(caplog):
         size_bytes=len(long_ogg),
         raw_bytes=long_ogg,
     )
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(LOG_WARNING):
         prep_long_ogg, err_long_ogg = await prepare_audio_for_deepseek(long_ogg_audio, ffmpeg_path="ffmpeg")
     assert prep_long_ogg is None
     assert "120s" in err_long_ogg

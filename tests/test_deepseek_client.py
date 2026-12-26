@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import logging
 from typing import Any
 from unittest.mock import patch
 
@@ -15,7 +14,7 @@ from hear_voice.audio_resolver import ResolvedAudio
 from hear_voice.config import HearVoiceConfig
 from hear_voice.deepseek_client import DeepSeekAsrClient, normalize_deepseek_asr_url
 from hear_voice.engine import resolve_endpoint
-from tests.conftest import make_ogg_opus_bytes, make_wav_bytes
+from tests.conftest import LOG_WARNING, make_ogg_opus_bytes, make_wav_bytes
 
 
 def test_normalize_deepseek_asr_url_variants():
@@ -179,7 +178,7 @@ async def test_deepseek_asr_retries_with_fresh_formdata_and_redacts_401(caplog):
         [_MockResp(401, {"error": {"message": f"invalid key {secret}"}})],
         recorded_401,
     )
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(LOG_WARNING):
         out_401 = await client.transcribe(audio, endpoint=ep)
     assert out_401 == ""
     assert len(recorded_401) == 1
@@ -207,7 +206,7 @@ async def test_deepseek_asr_rejects_over_120s_audio_cleanly(caplog):
     recorded: list[dict[str, Any]] = []
     client._session = _MockSession([], recorded)
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(LOG_WARNING):
         out = await client.transcribe(audio, endpoint=ep)
     assert out == ""
     assert recorded == []

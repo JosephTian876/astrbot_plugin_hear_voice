@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import logging
 from typing import Any
 from unittest.mock import patch
 
@@ -17,7 +16,7 @@ from hear_voice.engine import (
     resolve_endpoints,
     resolve_engine_kind,
 )
-from tests.conftest import FakeChatProvider, FakeContext, make_wav_bytes
+from tests.conftest import LOG_WARNING, FakeChatProvider, FakeContext, make_wav_bytes
 
 
 def test_resolve_engine_kind_auto_detection_and_explicit_overrides():
@@ -188,7 +187,7 @@ async def test_primary_gemini_fails_seamlessly_falls_back_to_deepseek_asr(caplog
     sess = _MultiRouteMockSession(_route)
     engine._transport._session = sess
 
-    with caplog.at_level(logging.WARNING), patch("hear_voice.engine.asyncio.sleep", return_value=None):
+    with caplog.at_level(LOG_WARNING), patch("hear_voice.engine.asyncio.sleep", return_value=None):
         res, status = await engine.transcribe_audio(audio)
 
     assert status == "ok"
@@ -507,7 +506,7 @@ async def test_gemini_400_unsupported_format_transcodes_wav_and_retries_once_suc
     engine._transport._session = sess
 
     with (
-        caplog.at_level(logging.WARNING),
+        caplog.at_level(LOG_WARNING),
         patch("hear_voice.audio_resolver._run_ffmpeg_transcode", side_effect=_fake_ffmpeg_transcode),
     ):
         res, status = await engine.transcribe_audio(audio, ffmpeg_path="/usr/bin/ffmpeg")
@@ -593,7 +592,7 @@ async def test_gemini_400_wav_retry_still_fails_then_falls_back_to_deepseek_and_
     engine._transport._session = sess
 
     with (
-        caplog.at_level(logging.WARNING),
+        caplog.at_level(LOG_WARNING),
         patch("hear_voice.audio_resolver._run_ffmpeg_transcode", side_effect=_fake_ffmpeg_transcode),
     ):
         res, status = await engine.transcribe_audio(amr_audio, ffmpeg_path="/usr/bin/ffmpeg")

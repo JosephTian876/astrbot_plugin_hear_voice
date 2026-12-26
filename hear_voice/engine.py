@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 
-from astrbot.api import logger
+from ._log import logger
 
 from .audio_resolver import (
     ResolvedAudio,

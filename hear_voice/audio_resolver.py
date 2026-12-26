@@ -23,12 +23,27 @@ from urllib.request import url2pathname
 import aiohttp
 from aiohttp.abc import AbstractResolver
 
-from astrbot.api import logger
+from ._log import logger
 
 from .config import HearVoiceConfig, redact_url
 
 _ALLOWED_LOCAL_EXTS = frozenset(
-    {".mp3", ".wav", ".amr", ".silk", ".slk", ".pcm", ".ogg", ".opus", ".aac", ".m4a", ".flac", ".bin"}
+    {
+        ".mp3",
+        ".wav",
+        ".amr",
+        ".silk",
+        ".slk",
+        ".pcm",
+        ".ogg",
+        ".opus",
+        ".aac",
+        ".m4a",
+        ".flac",
+        ".webm",
+        ".3gp",
+        ".bin",
+    }
 )
 _TEMP_PREFIX = "hvstt_"
 _MAX_REDIRECT_HOPS = 3
@@ -385,11 +400,15 @@ def detect_audio_format_bytes(data: bytes, suffix: str = "") -> str:
         return "ogg"
     if header.startswith(b"fLaC"):
         return "flac"
+    if header.startswith(b"\x1a\x45\xdf\xa3"):
+        return "webm"
     if len(header) >= 12 and header[4:8] == b"ftyp":
+        if header[8:11] in (b"3gp", b"3g2"):
+            return "3gp"
         return "m4a"
 
     ext = suffix.lower().lstrip(".")
-    if ext in {"mp3", "wav", "silk", "amr", "ogg", "opus", "aac", "m4a", "flac"}:
+    if ext in {"mp3", "wav", "silk", "amr", "ogg", "opus", "aac", "m4a", "flac", "webm", "3gp"}:
         return ext
     return "unknown"
 
@@ -960,7 +979,7 @@ async def encode_audio_bytes(
             source_format="ogg",
         )
 
-    if fmt in {"amr", "ogg", "opus", "aac", "m4a", "flac"}:
+    if fmt in {"amr", "ogg", "opus", "aac", "m4a", "flac", "webm", "3gp"}:
         if not ffmpeg_path:
             logger.warning(f"[HearVoice] 音频格式 {fmt} 需要 ffmpeg 转码，但未检测到可用 ffmpeg")
             return None
@@ -1100,6 +1119,10 @@ def _decode_inline_base64_ref(ref: str, max_bytes: int) -> tuple[bytes | None, s
             "audio/aac": ".aac",
             "audio/mp4": ".m4a",
             "audio/x-m4a": ".m4a",
+            "audio/webm": ".webm",
+            "video/webm": ".webm",
+            "audio/3gpp": ".3gp",
+            "audio/3gpp2": ".3gp",
         }.get(mime, "")
     else:
         return None, ""

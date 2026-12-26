@@ -23,7 +23,7 @@ def test_metadata_yaml_and_versions_stay_in_sync():
     assert meta["name"] == "astrbot_plugin_hear_voice"
     assert meta["display_name"] == "我听得见语音"
     assert meta["repo"] == "https://github.com/JosephTian876/astrbot_plugin_hear_voice"
-    assert meta["version"] == "0.3.1"
+    assert meta["version"] == "0.4.0"
     assert re.fullmatch(r"\d+\.\d+\.\d+", str(meta["version"]))
     assert f"当前版本 **{meta['version']}**" in readme
     assert f"## {meta['version']}" in changelog
@@ -100,6 +100,7 @@ def test_docs_api_and_readme_tree_cover_all_modules_and_extras():
     actual_modules = {p.name for p in (REPO / "hear_voice").glob("*.py")}
     expected_modules = {
         "__init__.py",
+        "_log.py",
         "config.py",
         "normalize.py",
         "audio_resolver.py",
@@ -137,13 +138,20 @@ def test_repo_contains_no_hardcoded_secrets_or_local_paths():
 
 
 def test_astrbot_cloud_logging_and_static_compliance():
-    """Enforce AstrBot Cloud static checks: logger MUST come exclusively from astrbot.api."""
-    prod_files = [
-        REPO / "main.py",
-        *sorted((REPO / "hear_voice").glob("*.py")),
-    ]
-    for path in prod_files:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    """Enforce AstrBot Cloud full-repo static checks across ALL .py files incl. tests/."""
+    skip_dirs = {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache"}
+    all_py_files = sorted(
+        path
+        for path in REPO.rglob("*.py")
+        if not any(part in skip_dirs for part in path.parts)
+    )
+    assert all_py_files
+
+    for path in all_py_files:
+        rel_parts = path.relative_to(REPO).parts
+        is_test = "tests" in rel_parts
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -155,8 +163,16 @@ def test_astrbot_cloud_logging_and_static_compliance():
                 assert mod != "logging" and not mod.startswith("logging."), (
                     f"Forbidden stdlib logging import in {path}:{node.lineno}"
                 )
+            elif (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "logging"
+            ):
+                raise AssertionError(
+                    f"Forbidden logging.{node.attr} usage in {path}:{node.lineno}"
+                )
             elif isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name):
+                if not is_test and isinstance(node.func, ast.Name):
                     assert node.func.id != "print", (
                         f"Forbidden print() call in {path}:{node.lineno}"
                     )
@@ -164,7 +180,22 @@ def test_astrbot_cloud_logging_and_static_compliance():
                     assert node.func.attr != "getLogger", (
                         f"Forbidden getLogger() call in {path}:{node.lineno}"
                     )
+                fn_name = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+                if fn_name in {"import_module", "__import__"}:
+                    for arg in node.args:
+                        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                            assert arg.value != "logging" and not arg.value.startswith(
+                                "logging."
+                            ), f"Forbidden dynamic logging import in {path}:{node.lineno}"
             elif isinstance(node, ast.FunctionDef):
                 assert node.name != "__del__", (
                     f"Forbidden __del__ method in {path}:{node.lineno}"
                 )
+        if not is_test:
+            assert '"plugin_data"' not in source and "'plugin_data'" not in source, (
+                f"Use StarTools.get_data_dir() instead of manual plugin_data assembly in {path}"
+            )
+
+    gitattributes = (REPO / ".gitattributes").read_text(encoding="utf-8")
+    assert "docs/architecture.png export-ignore" in gitattributes
+    assert "tests/ export-ignore" in gitattributes

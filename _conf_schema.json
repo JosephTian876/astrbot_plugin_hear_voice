@@ -197,6 +197,12 @@
     "default": "rich",
     "hint": "双轨隔离设计：Gemini rich 模式下写入消息链 Plain 与记忆系统的也只有纯原话，6 项声学分析仅在阶段 2 临时注入当轮 LLM 请求。若本轮最终由 DeepSeek ASR 或 OpenAI Whisper 等纯转写引擎完成，将自动仅输出纯净原话，绝不编造 6 项模板。"
   },
+  "inline_emotion_tag": {
+    "description": "在语音原话前缀附带极简情绪微标（群聊潜水/记忆留痕）",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭以保持极简原话；开启后在 Gemini rich 模式下会在前缀嵌入 4–12 字极简情绪微标（如 [语音消息（哽咽/轻声）]: 没事），让群聊潜水缓冲与长期记忆在 30 秒临时块过期后依然记得说话人的语气与情绪；纯转写引擎或无人声时绝不编造微标。"
+  },
   "thinking_effort": {
     "description": "思考强度（Gemini / 推理模型）",
     "type": "string",
@@ -436,6 +442,14 @@
     "min": 5,
     "max": 600,
     "hint": "作用于远程音频下载与 Gemini / DeepSeek / Whisper API 请求。"
+  },
+  "cep_transcribe_timeout_sec": {
+    "description": "CEP 联动语音转写超时预算（秒）",
+    "type": "int",
+    "default": 45,
+    "min": 10,
+    "max": 180,
+    "hint": "注册给「我会永远陪着你」手机端 / 一起聊等 CEP v2 audio.transcribe 服务的默认超时上限（默认 45 秒，给长语音与主失败切备通道留足预算）。"
   },
   "retry_times": {
     "description": "模型请求重试次数",

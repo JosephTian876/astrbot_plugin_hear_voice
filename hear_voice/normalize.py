@@ -12,6 +12,82 @@ DEFAULT_TRANSCRIPT_PREFIX = "[语音消息]: "
 DEFAULT_QUOTED_TRANSCRIPT_PREFIX = "[引用语音消息]: "
 
 _SILENT_MARKERS = ("【用户未说话】", "[用户未说话]", "用户未说话")
+_EMOTION_PLACEHOLDERS = frozenset(
+    {
+        "",
+        "无",
+        "无明显情绪",
+        "未知",
+        "不适用",
+        "【不适用】",
+        "[不适用]",
+        "n/a",
+        "none",
+        "null",
+    }
+)
+_EMOTION_SPLIT_RE = re.compile(r"[，,；;。、/|｜\n]+")
+_EMOTION_BRACKET_RE = re.compile(r"[（(][^）)]*[）)]|\[[^\]]*\]|【[^】]*】")
+_EMOTION_STRIP_RE = re.compile(r"[*`\"'“”‘’<>《》\[\]【】()（）:：]+")
+
+
+def build_compact_emotion_tag(rich: RichSTTResult, *, max_chars: int = 12) -> str:
+    """Extract an ultra-compact acoustic emotion micro-tag (e.g. ``哽咽/轻声``) from rich output.
+
+    Designed for optional inline prefix preservation (``inline_emotion_tag``) and
+    structured ``astrbot_stt_transcripts`` export so group-lurking buffers and
+    long-term memory keep speaker tone cues after the 30s Stage 2 TTL expires,
+    without polluting persona or fabricating tags on silent/pure-STT audio.
+    """
+    if rich.is_silent:
+        return ""
+    raw = (rich.emotion or "").strip()
+    if not raw or raw.lower() in _EMOTION_PLACEHOLDERS:
+        return ""
+
+    # Drop parenthetical elaborations and markdown wrappers first.
+    cleaned = _EMOTION_BRACKET_RE.sub("", raw)
+    cleaned = _EMOTION_STRIP_RE.sub("", cleaned).strip()
+    if not cleaned or cleaned.lower() in _EMOTION_PLACEHOLDERS:
+        return ""
+
+    tokens: list[str] = []
+    for part in _EMOTION_SPLIT_RE.split(cleaned):
+        tok = part.strip()
+        if not tok or tok.lower() in _EMOTION_PLACEHOLDERS:
+            continue
+        # Trim verbose leading phrases like "语气显得..." / "说话时带着..."
+        tok = re.sub(r"^(?:语气|情绪|态度|声音|听起来|显得|带有|带着|略带|比较|有些|非常|十分)+", "", tok).strip()
+        if not tok or tok.lower() in _EMOTION_PLACEHOLDERS:
+            continue
+        if tok not in tokens:
+            tokens.append(tok)
+        if len(tokens) >= 2:
+            break
+
+    if not tokens:
+        fallback = cleaned[:max_chars].strip()
+        return fallback if fallback.lower() not in _EMOTION_PLACEHOLDERS else ""
+
+    if len(tokens) == 2 and len(tokens[0]) + 1 + len(tokens[1]) <= max_chars:
+        return f"{tokens[0]}/{tokens[1]}"
+    return tokens[0][:max_chars].strip()
+
+
+def format_prefix_with_emotion_tag(prefix: str, emotion_tag: str) -> str:
+    """Insert a compact emotion micro-tag cleanly into a transcript prefix.
+
+    Example: ``"[语音消息]: "`` + ``"哽咽/轻声"`` -> ``"[语音消息（哽咽/轻声）]: "``.
+    """
+    tag = (emotion_tag or "").strip()
+    if not tag:
+        return prefix
+    close_idx = prefix.rfind("]")
+    if close_idx != -1:
+        return f"{prefix[:close_idx]}（{tag}）{prefix[close_idx:]}"
+    stripped = prefix.rstrip()
+    trailing = prefix[len(stripped) :]
+    return f"{stripped}（{tag}）{trailing}"
 
 _FIELD_HEAD_LOOKAHEAD = (
     r"(?=\n\s*(?:\d+[.)、]\s*|(?:\*\*)?\s*"

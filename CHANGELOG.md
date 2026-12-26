@@ -1,5 +1,18 @@
 # 更新日志
 
+## 0.4.0
+
+### 陪伴生态协同增强（Tier B）
+- **可选语音前缀极简情绪微标（`inline_emotion_tag`）**：新增可选配置项（默认 `false`，并同步暴露于 CEP v2 快捷面板），开启后在 Gemini `rich` 模式下为 `[语音消息]:` / `[引用语音消息]:` 前缀嵌入 4–12 字极简语气微标（如 `[语音消息（哽咽/轻声）]: 没事`），使 `private_companion` 群聊潜水缓冲与 `memory_companion` 在 30 秒临时块过期后仍可保留说话人情绪线索；同时始终在 `astrbot_stt_transcripts` 与 CEP `audio.transcribe` 返回中导出结构化 `emotion_tag` 字段，纯转写引擎或无人声绝不编造微标。
+- **手机端与 WebChat 录音格式扩容**：本地安全路径白名单 `_ALLOWED_LOCAL_EXTS`、魔数探测与 FFmpeg 转码链新增 `.webm` 与 `.3gp`（含 `audio/3gpp` / `audio/3gpp2` / `video/webm` MIME 映射）。
+- **放宽 CEP `audio.transcribe` 超时预算（`cep_transcribe_timeout_sec`）**：注册超时由固定 `20s` 提升为可配置默认 `45s`（范围 `10–180s`），确保移动端长语音及主失败切回退通道完整走完。
+
+### 插件市场合规与独立化加固（Tier A）
+- **全仓零 `import logging`（含 `tests/` 与 `tests/stubs/`）**：清除全部 6 个测试/桩文件中的标准库 `logging` 导入，改用纯 Python 轻量内存日志捕获器，并将 AST 合规门禁扩展至全仓所有 `.py` 文件。
+- **独立化薄日志垫片（`hear_voice/_log.py`）**：核心包统一经 `_log.py` 路由至 `astrbot.api.logger`（脱离 AstrBot 时平滑回落无依赖 `NullLogger`）。
+- **规范化持久化目录**：`transcript_cache.py` 切换为官方 `StarTools.get_data_dir("astrbot_plugin_hear_voice")`（独立运行回落 `HEAR_VOICE_DATA_DIR` 或内存模式），不再手拼 `plugin_data`。
+- **消除事件循环阻塞**：`cep_bridge.get_status()` 通过 `TranscriptCache.stats_async()` 异步查询 SQLite，`update_settings()` 通过 `asyncio.to_thread` 保存配置；新增 `.gitattributes` 排除重型架构图与测试目录，移除过窄的 `support_platforms: [aiocqhttp]` 声明。
+
 ## 0.3.1
 
 ### 修复与合规

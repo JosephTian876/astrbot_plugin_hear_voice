@@ -10,6 +10,7 @@ import sys
 import tempfile
 import types
 import wave
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,54 @@ STUBS_ROOT = Path(__file__).resolve().parent / "stubs"
 for path_entry in (str(STUBS_ROOT), str(REPO_ROOT)):
     if path_entry not in sys.path:
         sys.path.insert(0, path_entry)
+
+from astrbot.api import (  # noqa: E402
+    CAPTURED as _STUB_LOG_CAPTURED,
+    LOG_CRITICAL,
+    LOG_DEBUG,
+    LOG_ERROR,
+    LOG_INFO,
+    LOG_WARNING,
+    LogRecord,
+)
+
+
+class _MemoryLogCapture:
+    """Pure-Python drop-in replacement for pytest's caplog (zero stdlib logging)."""
+
+    def __init__(self) -> None:
+        self._min_level: int = LOG_DEBUG
+
+    @property
+    def records(self) -> list[LogRecord]:
+        return [r for r in _STUB_LOG_CAPTURED if r.levelno >= self._min_level]
+
+    @property
+    def text(self) -> str:
+        return "\n".join(r.message for r in self.records)
+
+    def clear(self) -> None:
+        _STUB_LOG_CAPTURED.clear()
+
+    @contextmanager
+    def at_level(self, level: int):
+        prev = self._min_level
+        self._min_level = level
+        try:
+            yield
+        finally:
+            self._min_level = prev
+
+
+@pytest.fixture
+def caplog() -> _MemoryLogCapture:
+    """Override pytest's logging-based caplog with our pure-Python stub capture."""
+    _STUB_LOG_CAPTURED.clear()
+    capture = _MemoryLogCapture()
+    try:
+        yield capture
+    finally:
+        _STUB_LOG_CAPTURED.clear()
 
 
 def make_wav_bytes(

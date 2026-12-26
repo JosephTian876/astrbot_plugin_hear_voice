@@ -22,7 +22,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from astrbot.api import logger
+from ._log import logger
 
 from .audio_resolver import (
     ResolvedAudio,
@@ -38,6 +38,7 @@ from .config import (
     sanitize_error_message,
 )
 from .engine import SttEndpointSpec, TranscriptionResult, resolve_engine_kind
+from .normalize import build_compact_emotion_tag
 
 if TYPE_CHECKING:  # pragma: no cover
     from main import HearVoicePlugin
@@ -73,6 +74,7 @@ SAFE_SETTING_KEYS: frozenset[str] = frozenset(
     {
         "enable_voice",
         "output_mode",
+        "inline_emotion_tag",
         "thinking_effort",
         "enable_fallback",
         "enable_private",
@@ -86,6 +88,7 @@ SAFE_SETTING_KEYS: frozenset[str] = frozenset(
 _BOOL_SETTING_KEYS: frozenset[str] = frozenset(
     {
         "enable_voice",
+        "inline_emotion_tag",
         "enable_fallback",
         "enable_private",
         "enable_group_voice",
@@ -125,6 +128,9 @@ _MIME_TO_SUFFIX: dict[str, str] = {
     "audio/x-m4a": ".m4a",
     "audio/silk": ".silk",
     "audio/webm": ".webm",
+    "video/webm": ".webm",
+    "audio/3gpp": ".3gp",
+    "audio/3gpp2": ".3gp",
 }
 
 _URL_CRED_RE = re.compile(r"(?i)(https?://)[^\s/@]+@")
@@ -145,7 +151,7 @@ def _read_plugin_version() -> str:
                 return match.group(1).strip()[:32]
     except Exception:
         pass
-    return "0.3.1"
+    return "0.4.0"
 
 
 PLUGIN_VERSION = _read_plugin_version()
@@ -231,6 +237,13 @@ def build_settings_schema() -> list[dict[str, Any]]:
                 {"value": "rich", "label": "Rich / 原话 + 声学分析"},
                 {"value": "simple", "label": "Simple / 仅纯原话"},
             ],
+        },
+        {
+            "key": "inline_emotion_tag",
+            "type": "bool",
+            "label": "前缀附带极简情绪微标",
+            "description": "在 [语音消息]: 前缀嵌入极简语气微标（如哽咽/轻声），群聊潜水与长期记忆也能保留语气线索",
+            "default": False,
         },
         {
             "key": "thinking_effort",
@@ -410,6 +423,7 @@ def _make_transcribe_error(reason: str) -> dict[str, Any]:
         "transcript": "",
         "rich_text": "",
         "emotion": "",
+        "emotion_tag": "",
         "speaker": "",
         "speed": "",
         "ambient": "",
@@ -585,7 +599,7 @@ class HearVoiceCepBridge:
                     display_name="我听得见语音",
                     handler=self._cep_transcribe_audio,
                     priority=60,
-                    timeout_seconds=20.0,
+                    timeout_seconds=float(self._plugin.cfg.cep_transcribe_timeout_sec),
                     is_active=self.is_service_active,
                     metadata={
                         "rich_mode": True,
@@ -644,6 +658,7 @@ class HearVoiceCepBridge:
         return {
             "enable_voice": bool(cfg.enable_voice),
             "output_mode": str(cfg.output_mode),
+            "inline_emotion_tag": bool(cfg.inline_emotion_tag),
             "thinking_effort": str(cfg.thinking_effort),
             "enable_fallback": bool(cfg.enable_fallback),
             "enable_private": bool(cfg.enable_private),
@@ -677,7 +692,7 @@ class HearVoiceCepBridge:
         primary_label, _primary_configured = _describe_slot_sanitized(cfg, "primary", primary_ep)
         fallback_label, fallback_configured = _describe_slot_sanitized(cfg, "fallback", fallback_ep)
 
-        cache_stats = self._plugin.engine.cache.stats()
+        cache_stats = await self._plugin.engine.cache.stats_async()
         ffmpeg_ready = bool(getattr(self._plugin.pipeline, "ffmpeg_path", ""))
 
         # Determine overall state & warnings
@@ -913,9 +928,12 @@ class HearVoiceCepBridge:
 
             save_fn = getattr(raw_cfg, "save_config", None)
             if callable(save_fn):
-                res = save_fn()
-                if inspect.isawaitable(res):
-                    await res
+                if inspect.iscoroutinefunction(save_fn):
+                    await save_fn()
+                else:
+                    res = await asyncio.to_thread(save_fn)
+                    if inspect.isawaitable(res):
+                        await res
         except Exception as exc:
             for key, old_val in backup.items():
                 if old_val is sentinel:
@@ -1147,6 +1165,7 @@ class HearVoiceCepBridge:
             "transcript": result.transcript,
             "rich_text": result.raw_text if result.is_rich else "",
             "emotion": rich.emotion if result.is_rich else "",
+            "emotion_tag": build_compact_emotion_tag(rich) if result.is_rich else "",
             "speaker": rich.speaker if result.is_rich else "",
             "speed": rich.speed if result.is_rich else "",
             "ambient": rich.ambient if result.is_rich else "",
