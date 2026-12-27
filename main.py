@@ -62,6 +62,7 @@ class HearVoicePlugin(Star):
             f"fallback={self.cfg.enable_fallback}/{self.cfg.fallback_engine}, "
             f"fallback_provider={self.cfg.fallback_provider_id or '<standalone>'}, "
             f"private={self.cfg.enable_private}, group={self.cfg.enable_group_voice}, "
+            f"audio_files={self.cfg.handle_audio_files}, "
             f"skip_self_quoted={self.cfg.skip_self_quoted_voice}, "
             f"cache={'✓' if self.cfg.enable_transcript_cache else '✗'}, "
             f"fail={self.cfg.on_stt_fail}, concurrency={self.cfg.stt_max_concurrency}, "

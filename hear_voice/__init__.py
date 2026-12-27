@@ -1,5 +1,7 @@
 """Non-hijacking two-stage multi-engine STT plugin package for AstrBot (我听得见语音)."""
 
+__version__ = "0.5.0"
+
 from .cep_bridge import HearVoiceCepBridge
 from .config import HearVoiceConfig, redact_secret, redact_url, sanitize_error_message
 from .deepseek_client import DeepSeekAsrClient, normalize_deepseek_asr_url
@@ -56,6 +58,7 @@ from .transcript_cache import (
 )
 
 __all__ = [
+    "__version__",
     "CachedTranscription",
     "DeepSeekAsrClient",
     "EXTRA_COMPANION_TRANSCRIPTS",

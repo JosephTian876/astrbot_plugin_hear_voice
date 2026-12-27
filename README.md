@@ -1,6 +1,6 @@
 # 我听得见语音 (`astrbot_plugin_hear_voice`)
 
-> 当前版本 **0.4.0** ｜ 适配 **AstrBot >= 4.24.1**（基于符号存在性论证：依赖 `TextPart.mark_as_temp()` 的 `_no_save` 机制；已在 AstrBot `4.30` 源码契约上完成离线验证） ｜ **MIT License**
+> 当前版本 **0.5.0** ｜ 适配 **AstrBot >= 4.24.1**（基于符号存在性论证：依赖 `TextPart.mark_as_temp()` 的 `_no_save` 机制；已在 AstrBot `4.30` 源码契约上完成离线验证） ｜ **MIT License**
 
 一个面向 AstrBot 的**非抢答、双阶段、多引擎主备**语音理解插件，原生支持 **Gemini 多模态**（原生 `generateContent` / OpenAI 兼容 `input_audio`）、**DeepSeek 官方 ASR**（`POST /v1/tools/asr`）与 **OpenAI Whisper** 自由主/备组合，内置 SHA-256 持久化转写缓存、大体积 WAV 自动压缩与默认静默放行失败策略（`on_stt_fail="pass"`），原生兼容「我会永远陪着你」（`astrbot_plugin_private_companion`）与「我会牢牢记住你」（`astrbot_plugin_memory_companion`），并可选通过 CEP v2 接入陪伴小屋第 7 Tab「语音理解」与语音模型卡。
 
@@ -30,6 +30,10 @@
 - **SHA-256 双层持久化转写缓存与跳过自身引用语音（`hear_voice/transcript_cache.py`）**：
   - 内存 LRU + 本地 SQLite（WAL 模式）双层缓存，按音频内容 SHA-256 哈希、输出模式与自定义提示词索引，重复语音或二次引用语音 **0ms 零计费命中**；
   - 默认开启 `skip_self_quoted_voice`，当群友引用机器人自己刚发出的 TTS 语音时自动跳过，避免无效转写阻塞管线。
+- **直发与引用音频文件识别（`handle_audio_files`，默认开启）**：
+  - 自动识别直发或 `Reply` 引用消息中的常见音频文件附件（`.mp3` / `.wav` / `.m4a` / `.flac` / `.ogg` / `.opus` / `.aac` / `.amr` / `.silk` / `.slk` / `.wma`），自动忽略 `.html` / `.zip` / `.mp4` / 非纯音频 `.webm` 等非音频文件；
+  - 异步安全解析（绝不在事件循环内触发 `File.file` 同步阻塞下载），下载前优先校验 `file_size <= max_audio_mb`，支持受信任平台文件直链下载（仍保留完整 SSRF / 私网拦截 / 体积上限防护，无需放开全局 `allow_remote_audio_url`），遇到缺失 URL 或 HTTP `401/403/404/410` 自动优先调用 OneBot `get_group_file_url` / `get_private_file_url` 刷新链接（再兜底 `get_file` 或异步 `comp.get_file()`）；
+  - 阶段 1 以 `[音频文件 <name>]: ...` / `[引用音频文件 <name>]: ...` 清晰标注并在 `astrbot_stt_transcripts` 写入 `component_kind` 与 `filename`；阶段 2 精准清理已转写音频对应的 `[File Attachment...: name <name>, path ...]` 占位与 `req.audio_urls` 条目，完整保留同消息中的其他非音频文档附件。
 - **两阶段非抢答双轨隔离与 KV-Cache 保护（`hear_voice/hook_pipeline.py`）**：
   - **阶段 1（`priority=300000` 消息事件钩子）**：先于陪伴与记忆插件完成语音解析，**绝不调用 `request_llm()`**、**保留原 `Record` 位置不变**，仅将纯净原话 `[语音消息]: ...` 追加写入 `Plain` 与 `message_str`，同时导出 `_hear_voice_*`、`_gemini_stt_*` 兼容别名与 `astrbot_stt_transcripts`；
   - **阶段 2（`on_llm_request`, `priority=300000`）**：严格停止原地修改历史 `req.contexts` 以完整保护多轮对话 KV-Cache，仅通过 `TextPart(...).mark_as_temp()`（`_no_save=True`）将 Gemini `rich` 模式 6 项声学分析写入 `req.extra_user_content_parts`；若最终命中 DeepSeek ASR / Whisper 等纯转写引擎，绝不编造 6 项声学模板，也不注入空临时块；跨防抖合并保留声学线索，并在 `priority=240000` 清理多语音重复临时块，同时清理冗余 `req.audio_urls` 与 `[Audio Attachment: ...]` 占位。

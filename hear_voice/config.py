@@ -401,6 +401,7 @@ class HearVoiceConfig:
     user_whitelist: list[str] = field(default_factory=list)
     group_voice_reply_probability: float = 1.0
     handle_quoted_voice: bool = True
+    handle_audio_files: bool = True
     skip_self_quoted_voice: bool = True
     max_voice_count: int = 3
     skip_if_already_transcribed: bool = True
@@ -600,6 +601,7 @@ class HearVoiceConfig:
                 notices=notices,
             ),
             handle_quoted_voice=_coerce_bool(src.get("handle_quoted_voice", True), True),
+            handle_audio_files=_coerce_bool(src.get("handle_audio_files", True), True),
             skip_self_quoted_voice=_coerce_bool(src.get("skip_self_quoted_voice", True), True),
             max_voice_count=_coerce_int(
                 src.get("max_voice_count", 3),

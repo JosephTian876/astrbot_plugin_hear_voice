@@ -6,6 +6,7 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import inspect
+import os
 import random
 import re
 import time
@@ -97,9 +98,15 @@ _PENDING_STAGE2_TTL_SEC = 30.0
 _PENDING_STAGE2_MAX_KEYS = 64
 _PENDING_STAGE2_MAX_PER_KEY = 4
 _AUDIO_ATTACHMENT_RE = re.compile(
-    r"^\[(?:Audio Attachment(?:\s+in quoted message)?:\s*.*|Voice unavailable)\]$",
+    r"^\[(?:Audio Attachment(?:\s+in quoted message)?:\s*(?P<detail>.*)|Voice unavailable)\]$",
     re.IGNORECASE,
 )
+_FILE_ATTACHMENT_RE = re.compile(
+    r"^\[(?:(?:Audio\s+)?File\s+Attachment(?:\s+in\s+quoted\s+message)?)"
+    r"(?:\s+unavailable)?:\s*name\s+(?P<name>.+?)(?:,\s*path\s+(?P<path>.+))?\]$",
+    re.IGNORECASE,
+)
+_ASTRBOT_UNSAFE_FILENAME_CHARS = '<>:"/\\|?*'
 _COMMAND_FILTER_NAMES = frozenset({"CommandFilter", "CommandGroupFilter"})
 
 
@@ -112,6 +119,8 @@ class _PendingStage2Cue:
     stage2_text: str
     transcripts: tuple[str, ...]
     plain_lines: tuple[str, ...]
+    transcribed_filenames: tuple[str, ...] = ()
+    has_record: bool = True
 
 
 def _get_messages(event: Any) -> list[Any] | None:
@@ -302,6 +311,69 @@ def _is_redundant_audio_text(text: str) -> bool:
     return bool(_AUDIO_ATTACHMENT_RE.match(stripped))
 
 
+def _normalize_attachment_name(name: str) -> str:
+    raw = str(name or "").strip().replace("\\", "/")
+    return os.path.basename(raw).strip().lower()
+
+
+def _sanitize_astrbot_stem(name: str) -> str:
+    base = _normalize_attachment_name(name)
+    for ch in _ASTRBOT_UNSAFE_FILENAME_CHARS:
+        base = base.replace(ch, "_")
+    return os.path.splitext(base)[0]
+
+
+def _match_transcribed_file_placeholder(
+    text: str,
+    normalized_names: set[str],
+) -> tuple[bool, str]:
+    """Match ``[File Attachment...: name <transcribed_name>, path ...]`` and return ``(matched, path)``."""
+    if not normalized_names:
+        return False, ""
+    stripped = (text or "").strip()
+    if not stripped:
+        return False, ""
+    match = _FILE_ATTACHMENT_RE.match(stripped)
+    if not match:
+        return False, ""
+    cand_name = _normalize_attachment_name(match.group("name") or "")
+    if not cand_name:
+        return False, ""
+    sanitized_cand = cand_name
+    for ch in _ASTRBOT_UNSAFE_FILENAME_CHARS:
+        sanitized_cand = sanitized_cand.replace(ch, "_")
+    if cand_name in normalized_names or sanitized_cand in normalized_names:
+        return True, (match.group("path") or "").strip()
+    return False, ""
+
+
+def _audio_url_matches_transcribed_files(
+    url_or_path: Any,
+    extracted_paths: set[str],
+    transcribed_filenames: tuple[str, ...],
+) -> bool:
+    raw = str(url_or_path or "").strip()
+    if not raw:
+        return False
+    norm_raw = os.path.normcase(os.path.normpath(raw))
+    if raw in extracted_paths or norm_raw in extracted_paths:
+        return True
+    base = _normalize_attachment_name(raw.split("?", 1)[0])
+    if not base:
+        return False
+    for fn in transcribed_filenames:
+        norm_fn = _normalize_attachment_name(fn)
+        if not norm_fn:
+            continue
+        if base == norm_fn:
+            return True
+        stem = _sanitize_astrbot_stem(fn)
+        ext = os.path.splitext(norm_fn)[1]
+        if stem and ext and base.startswith(f"fileseg_{stem}_") and base.endswith(ext):
+            return True
+    return False
+
+
 class HearVoicePipeline:
     """Two-stage non-hijacking multi-engine STT pipeline compatible with companion and memory plugins."""
 
@@ -346,10 +418,13 @@ class HearVoicePipeline:
         stage2_text: str,
         transcripts: list[str],
         plain_lines: list[str],
+        transcribed_filenames: list[str] | tuple[str, ...] = (),
+        has_record: bool = True,
     ) -> int:
         self._next_cue_id += 1
         cue_id = self._next_cue_id
-        if not stage2_text:
+        clean_filenames = tuple(f for f in transcribed_filenames if f)
+        if not stage2_text and not clean_filenames:
             return cue_id
         key = self._stage2_session_key(event)
         if not key[0] and not key[1]:
@@ -367,6 +442,8 @@ class HearVoicePipeline:
                 stage2_text=stage2_text,
                 transcripts=tuple(t for t in transcripts if t),
                 plain_lines=tuple(p for p in plain_lines if p),
+                transcribed_filenames=clean_filenames,
+                has_record=has_record,
             )
         )
         if len(bucket) > _PENDING_STAGE2_MAX_PER_KEY:
@@ -383,7 +460,7 @@ class HearVoicePipeline:
         req: Any,
         *,
         exclude_cue_id: int | None = None,
-    ) -> list[str]:
+    ) -> list[_PendingStage2Cue]:
         """Consume unconsumed debounced Stage 2 cues whose transcript appears in this turn."""
         key = self._stage2_session_key(event)
         bucket = self._pending_stage2.get(key)
@@ -400,7 +477,7 @@ class HearVoicePipeline:
             if part
         )
 
-        matched_texts: list[str] = []
+        matched_cues: list[_PendingStage2Cue] = []
         remaining: list[_PendingStage2Cue] = []
         for cue in bucket:
             if (now - cue.created_at) > _PENDING_STAGE2_TTL_SEC:
@@ -411,7 +488,7 @@ class HearVoicePipeline:
                 any(line in prompt_haystack for line in cue.plain_lines)
                 or any(tr in prompt_haystack for tr in cue.transcripts)
             ):
-                matched_texts.append(cue.stage2_text)
+                matched_cues.append(cue)
             else:
                 remaining.append(cue)
 
@@ -419,7 +496,7 @@ class HearVoicePipeline:
             self._pending_stage2[key] = remaining
         else:
             self._pending_stage2.pop(key, None)
-        return matched_texts
+        return matched_cues
 
     def _debug(self, msg: str) -> None:
         if self.cfg.debug_mode:
@@ -541,23 +618,47 @@ class HearVoicePipeline:
         quoted_items = [(v, r) for v, r in items if v.source_kind == "quoted"]
         lines: list[str] = []
 
-        for idx, (_, res) in enumerate(direct_items, 1):
-            base_prefix = (
-                self.cfg.transcript_prefix
-                if len(direct_items) == 1
-                else f"[语音消息 {idx}]: "
-            )
+        direct_record_total = sum(
+            1 for v, _ in direct_items if v.source_component_kind != "file"
+        )
+        direct_record_idx = 0
+        for voice, res in direct_items:
+            if voice.source_component_kind == "file":
+                base_prefix = (
+                    f"[音频文件 {voice.filename}]: "
+                    if voice.filename
+                    else "[音频文件]: "
+                )
+            else:
+                direct_record_idx += 1
+                base_prefix = (
+                    self.cfg.transcript_prefix
+                    if direct_record_total == 1
+                    else f"[语音消息 {direct_record_idx}]: "
+                )
             if self.cfg.inline_emotion_tag and res.is_rich:
                 tag = build_compact_emotion_tag(res.rich_result)
                 base_prefix = format_prefix_with_emotion_tag(base_prefix, tag)
             lines.append(f"{base_prefix}{res.transcript}")
 
-        for idx, (_, res) in enumerate(quoted_items, 1):
-            base_prefix = (
-                self.cfg.quoted_transcript_prefix
-                if len(quoted_items) == 1
-                else f"[引用语音消息 {idx}]: "
-            )
+        quoted_record_total = sum(
+            1 for v, _ in quoted_items if v.source_component_kind != "file"
+        )
+        quoted_record_idx = 0
+        for voice, res in quoted_items:
+            if voice.source_component_kind == "file":
+                base_prefix = (
+                    f"[引用音频文件 {voice.filename}]: "
+                    if voice.filename
+                    else "[引用音频文件]: "
+                )
+            else:
+                quoted_record_idx += 1
+                base_prefix = (
+                    self.cfg.quoted_transcript_prefix
+                    if quoted_record_total == 1
+                    else f"[引用语音消息 {quoted_record_idx}]: "
+                )
             if self.cfg.inline_emotion_tag and res.is_rich:
                 tag = build_compact_emotion_tag(res.rich_result)
                 base_prefix = format_prefix_with_emotion_tag(base_prefix, tag)
@@ -647,7 +748,15 @@ class HearVoicePipeline:
         sections.extend(self._build_speaker_meta_lines(event, is_group))
 
         for idx, (voice, res) in enumerate(items, 1):
-            source_label = "引用语音" if voice.source_kind == "quoted" else "直发语音"
+            if voice.source_component_kind == "file":
+                name_part = f" {voice.filename}" if voice.filename else ""
+                source_label = (
+                    f"引用音频文件{name_part}"
+                    if voice.source_kind == "quoted"
+                    else f"音频文件{name_part}"
+                )
+            else:
+                source_label = "引用语音" if voice.source_kind == "quoted" else "直发语音"
             if res.is_rich:
                 sections.append(f"[语音 {idx}（{source_label}）]")
                 sections.append(res.raw_text.strip())
@@ -761,6 +870,7 @@ class HearVoicePipeline:
             voices = extract_voice_sources(
                 event,
                 handle_quoted_voice=self.cfg.handle_quoted_voice,
+                handle_audio_files=self.cfg.handle_audio_files,
                 max_count=self.cfg.max_voice_count,
             )
             if not voices:
@@ -776,7 +886,8 @@ class HearVoicePipeline:
                 skipped_self_quoted = 0
                 for voice in voices:
                     if (
-                        voice.source_kind == "quoted"
+                        voice.source_component_kind == "record"
+                        and voice.source_kind == "quoted"
                         and voice.reply_sender_id
                         and voice.reply_sender_id == self_id
                     ):
@@ -861,9 +972,14 @@ class HearVoicePipeline:
             plain_lines = self._format_plain_lines(completed)
             individual_transcripts = [res.transcript for _, res in completed]
             plain_transcript_only = "\n".join(individual_transcripts).strip()
+            transcribed_filenames = [
+                v.filename for v, _ in completed if v.source_component_kind == "file" and v.filename
+            ]
+            has_record = any(v.source_component_kind != "file" for v, _ in completed)
             raw_text_combined = "\n\n".join(
                 (
-                    f"[语音 {idx}（{'引用' if v.source_kind == 'quoted' else '直发'}）]\n{res.raw_text}"
+                    f"[语音 {idx}（{'引用' if v.source_kind == 'quoted' else '直发'}"
+                    f"{'音频文件 ' + v.filename if v.source_component_kind == 'file' and v.filename else ('音频文件' if v.source_component_kind == 'file' else '')}）]\n{res.raw_text}"
                     if len(completed) > 1
                     else res.raw_text
                 )
@@ -875,6 +991,8 @@ class HearVoicePipeline:
                 stage2_text=stage2_text,
                 transcripts=individual_transcripts,
                 plain_lines=plain_lines,
+                transcribed_filenames=transcribed_filenames,
+                has_record=has_record,
             )
 
             engines_ordered: list[str] = []
@@ -913,6 +1031,8 @@ class HearVoicePipeline:
                     "plain_prompt": "\n".join(plain_lines),
                     "transcript": plain_transcript_only,
                     "transcripts": individual_transcripts,
+                    "transcribed_filenames": transcribed_filenames,
+                    "has_record": has_record,
                     "cue_id": cue_id,
                 },
             )
@@ -922,6 +1042,8 @@ class HearVoicePipeline:
                     {
                         "index": voice.index,
                         "source": voice.source_kind,
+                        "component_kind": voice.source_component_kind,
+                        "filename": voice.filename,
                         "transcript": res.transcript,
                         "rich_text": res.raw_text if res.is_rich else "",
                         "emotion": res.rich_result.emotion if res.is_rich else "",
@@ -988,30 +1110,91 @@ class HearVoicePipeline:
         except Exception as exc:
             logger.error(f"[HearVoice] 阶段 1 处理异常: {type(exc).__name__}: {exc}")
 
-    def _clean_req_audio_attachments(self, req: Any) -> bool:
-        """Clean ONLY current-turn audio placeholders; never mutate historical ``req.contexts``."""
+    def _clean_req_audio_attachments(
+        self,
+        req: Any,
+        *,
+        transcribed_filenames: tuple[str, ...] | list[str] = (),
+        has_record: bool = True,
+    ) -> bool:
+        """Clean ONLY current-turn audio & transcribed audio-file placeholders; never mutate ``req.contexts``."""
         cleaned = False
+        file_names_tuple = tuple(str(fn).strip() for fn in transcribed_filenames if str(fn or "").strip())
+        normalized_names: set[str] = set()
+        for fn in file_names_tuple:
+            norm = _normalize_attachment_name(fn)
+            if norm:
+                normalized_names.add(norm)
+                san = norm
+                for ch in _ASTRBOT_UNSAFE_FILENAME_CHARS:
+                    san = san.replace(ch, "_")
+                normalized_names.add(san)
 
-        if hasattr(req, "audio_urls"):
-            urls = getattr(req, "audio_urls", None)
-            if isinstance(urls, list) and urls:
-                urls.clear()
-                cleaned = True
-
+        extracted_file_paths: set[str] = set()
         extra_parts = getattr(req, "extra_user_content_parts", None)
         if isinstance(extra_parts, list):
             kept_parts: list[Any] = []
             for part in extra_parts:
                 ptype, ptext = _part_type_and_text(part)
-                if ptype in ("audio_url", "input_audio"):
+                if ptype in ("audio_url", "input_audio") and (has_record or file_names_tuple):
                     cleaned = True
                     continue
-                if ptype == "text" and _is_redundant_audio_text(ptext):
-                    cleaned = True
-                    continue
+                if ptype == "text":
+                    if has_record and _is_redundant_audio_text(ptext):
+                        cleaned = True
+                        continue
+                    matched_file, extracted_path = _match_transcribed_file_placeholder(
+                        ptext, normalized_names
+                    )
+                    if matched_file:
+                        cleaned = True
+                        if extracted_path:
+                            extracted_file_paths.add(extracted_path)
+                            extracted_file_paths.add(
+                                os.path.normcase(os.path.normpath(extracted_path))
+                            )
+                        continue
+                    if file_names_tuple:
+                        m_audio = _AUDIO_ATTACHMENT_RE.match((ptext or "").strip())
+                        if m_audio:
+                            detail = (m_audio.group("detail") or "").strip()
+                            if detail.lower().startswith("path "):
+                                cand_path = detail[5:].strip()
+                                if _audio_url_matches_transcribed_files(
+                                    cand_path, extracted_file_paths, file_names_tuple
+                                ):
+                                    cleaned = True
+                                    extracted_file_paths.add(cand_path)
+                                    extracted_file_paths.add(
+                                        os.path.normcase(os.path.normpath(cand_path))
+                                    )
+                                    continue
                 kept_parts.append(part)
             if len(kept_parts) != len(extra_parts):
                 extra_parts[:] = kept_parts
+
+        if hasattr(req, "audio_urls"):
+            urls = getattr(req, "audio_urls", None)
+            if isinstance(urls, list) and urls:
+                if has_record:
+                    urls.clear()
+                    cleaned = True
+                elif file_names_tuple:
+                    kept_urls: list[Any] = []
+                    for entry in urls:
+                        if _audio_url_matches_transcribed_files(
+                            entry, extracted_file_paths, file_names_tuple
+                        ):
+                            cleaned = True
+                            continue
+                        kept_urls.append(entry)
+                    if len(kept_urls) == len(urls) and len(urls) <= len(file_names_tuple):
+                        # Transcoded temp paths without the original filename stem
+                        # still correspond to the transcribed audio files on this turn.
+                        urls.clear()
+                        cleaned = True
+                    elif len(kept_urls) != len(urls):
+                        urls[:] = kept_urls
 
         return cleaned
 
@@ -1043,14 +1226,26 @@ class HearVoicePipeline:
         )
 
         if not done:
-            # Debounce recovery: if an earlier voice event from the same speaker/session
+            # Debounce recovery: if an earlier voice/audio-file event from the same speaker/session
             # was merged into this text event by private_companion, recover its Stage 2 cues.
             debounced_cues = self._consume_pending_stage2(event, req)
             if not debounced_cues:
                 return
+            debounced_filenames: list[str] = []
+            for cue in debounced_cues:
+                for fn in cue.transcribed_filenames:
+                    if fn not in debounced_filenames:
+                        debounced_filenames.append(fn)
+            debounced_has_record = any(cue.has_record for cue in debounced_cues)
             if self.cfg.cleanup_audio_attachments:
-                self._clean_req_audio_attachments(req)
-            combined_debounced = "\n\n".join(debounced_cues).strip()
+                self._clean_req_audio_attachments(
+                    req,
+                    transcribed_filenames=debounced_filenames,
+                    has_record=debounced_has_record,
+                )
+            combined_debounced = "\n\n".join(
+                cue.stage2_text for cue in debounced_cues if cue.stage2_text
+            ).strip()
             self._inject_stage2_temp_part(req, combined_debounced)
             return
 
@@ -1059,6 +1254,8 @@ class HearVoicePipeline:
 
         payload = _get_extra(event, _EXTRA_STAGE2_PAYLOAD, None)
         cue_id: int | None = None
+        transcribed_filenames: list[str] = []
+        has_record = True
         if not isinstance(payload, dict):
             stage2_text = str(
                 _get_extra(event, EXTRA_HEAR_VOICE_FORWARD_TEXT, "")
@@ -1071,22 +1268,51 @@ class HearVoicePipeline:
                 or ""
             ).strip()
             plain_prompt = f"{self.cfg.transcript_prefix}{transcript}" if transcript else ""
+            structured_meta = _get_extra(event, EXTRA_COMPANION_TRANSCRIPTS, None)
+            if isinstance(structured_meta, list) and structured_meta:
+                transcribed_filenames = [
+                    str(item.get("filename") or "").strip()
+                    for item in structured_meta
+                    if isinstance(item, dict)
+                    and item.get("component_kind") == "file"
+                    and str(item.get("filename") or "").strip()
+                ]
+                has_record = any(
+                    isinstance(item, dict) and item.get("component_kind", "record") != "file"
+                    for item in structured_meta
+                )
         else:
             stage2_text = str(payload.get("stage2_text", "") or "").strip()
             plain_prompt = str(payload.get("plain_prompt", "") or "").strip()
             raw_cue_id = payload.get("cue_id")
             if isinstance(raw_cue_id, int):
                 cue_id = raw_cue_id
+            raw_fns = payload.get("transcribed_filenames")
+            if isinstance(raw_fns, (list, tuple)):
+                transcribed_filenames = [str(fn).strip() for fn in raw_fns if str(fn or "").strip()]
+            if "has_record" in payload:
+                has_record = bool(payload.get("has_record"))
 
         # Merge any earlier debounced voice cues from the same speaker/session whose transcript
         # is also present in this merged turn, while popping this event's own pending cue entry.
         earlier_cues = self._consume_pending_stage2(event, req, exclude_cue_id=cue_id)
         if earlier_cues:
-            parts_to_join = [*earlier_cues, *([stage2_text] if stage2_text else [])]
+            earlier_texts = [cue.stage2_text for cue in earlier_cues if cue.stage2_text]
+            parts_to_join = [*earlier_texts, *([stage2_text] if stage2_text else [])]
             stage2_text = "\n\n".join(p for p in parts_to_join if p).strip()
+            for cue in earlier_cues:
+                for fn in cue.transcribed_filenames:
+                    if fn not in transcribed_filenames:
+                        transcribed_filenames.append(fn)
+                if cue.has_record:
+                    has_record = True
 
         if self.cfg.cleanup_audio_attachments:
-            if self._clean_req_audio_attachments(req):
+            if self._clean_req_audio_attachments(
+                req,
+                transcribed_filenames=transcribed_filenames,
+                has_record=has_record,
+            ):
                 _set_dual_extra(event, EXTRA_HEAR_VOICE_AUDIO_CLEANED, EXTRA_STT_AUDIO_CLEANED, True)
 
         current_prompt = getattr(req, "prompt", None)

@@ -23,10 +23,13 @@ def test_metadata_yaml_and_versions_stay_in_sync():
     assert meta["name"] == "astrbot_plugin_hear_voice"
     assert meta["display_name"] == "我听得见语音"
     assert meta["repo"] == "https://github.com/JosephTian876/astrbot_plugin_hear_voice"
-    assert meta["version"] == "0.4.0"
+    assert meta["version"] == "0.5.0"
     assert re.fullmatch(r"\d+\.\d+\.\d+", str(meta["version"]))
     assert f"当前版本 **{meta['version']}**" in readme
     assert f"## {meta['version']}" in changelog
+    import hear_voice
+
+    assert hear_voice.__version__ == meta["version"]
 
 
 def test_conf_schema_valid_types_labels_defaults_and_secret_flags():
@@ -46,6 +49,7 @@ def test_conf_schema_valid_types_labels_defaults_and_secret_flags():
     assert schema["on_stt_fail"]["default"] == "pass"
     assert schema["thinking_effort"]["default"] == "follow"
     assert schema["skip_self_quoted_voice"]["default"] is True
+    assert schema["handle_audio_files"]["default"] is True
     assert schema["enable_transcript_cache"]["default"] is True
     assert schema["compress_wav_before_upload"]["default"] is True
     assert schema["api_key"].get("secret") is True

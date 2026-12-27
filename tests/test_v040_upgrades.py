@@ -235,7 +235,7 @@ async def test_cep_bridge_offloads_sqlite_stats_and_widens_transcribe_timeout(tm
         stats_async_spy = AsyncMock(wraps=plugin.engine.cache.stats_async)
         plugin.engine.cache.stats_async = stats_async_spy  # type: ignore[method-assign]
         status = await plugin.cep_bridge.get_status()
-        assert status["version"] == "0.4.0"
+        assert status["version"] == "0.5.0"
         assert stats_async_spy.await_count == 1
     finally:
         await plugin.terminate()

@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import io
 import ipaddress
 import os
+import re
 import shutil
 import socket
 import struct
@@ -15,9 +17,9 @@ import subprocess
 import tempfile
 import time
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 from urllib.request import url2pathname
 
 import aiohttp
@@ -42,9 +44,27 @@ _ALLOWED_LOCAL_EXTS = frozenset(
         ".flac",
         ".webm",
         ".3gp",
+        ".wma",
         ".bin",
     }
 )
+_AUDIO_FILE_EXTS = frozenset(
+    {
+        ".mp3",
+        ".wav",
+        ".m4a",
+        ".flac",
+        ".ogg",
+        ".opus",
+        ".aac",
+        ".amr",
+        ".silk",
+        ".slk",
+        ".wma",
+    }
+)
+_REFRESHABLE_HTTP_STATUSES = frozenset({401, 403, 404, 410})
+_CTRL_SPACE_RE = re.compile(r"[\r\n\t]+")
 _TEMP_PREFIX = "hvstt_"
 _MAX_REDIRECT_HOPS = 3
 _SUBPROCESS_TIMEOUT_SEC = 30.0
@@ -57,13 +77,15 @@ DEEPSEEK_SUPPORTED_WAV_RATES = frozenset({8000, 16000, 22050, 24000, 32000, 4410
 
 @dataclass(frozen=True)
 class VoiceSource:
-    """One voice component discovered on an incoming event."""
+    """One voice or audio-file component discovered on an incoming event."""
 
     index: int
     component: Any
     source_kind: Literal["direct", "quoted"]
     reply_sender_id: str = ""
     reply_message_id: str = ""
+    source_component_kind: Literal["record", "file"] = "record"
+    filename: str = ""
 
 
 @dataclass(frozen=True)
@@ -238,9 +260,14 @@ async def resolve_host_ips(host: str, port: int) -> list[str]:
     return ips
 
 
-async def prepare_remote_target(url: str, cfg: HearVoiceConfig) -> tuple[bool, dict[str, Any] | None]:
+async def prepare_remote_target(
+    url: str,
+    cfg: HearVoiceConfig,
+    *,
+    trusted_platform_url: bool = False,
+) -> tuple[bool, dict[str, Any] | None]:
     """Validate a remote HTTP(S) audio URL against SSRF and domain whitelist rules."""
-    if not cfg.allow_remote_audio_url:
+    if not cfg.allow_remote_audio_url and not trusted_platform_url:
         return False, None
 
     parsed = urlparse(url)
@@ -251,7 +278,9 @@ async def prepare_remote_target(url: str, cfg: HearVoiceConfig) -> tuple[bool, d
     if not host or (cfg.block_private_network and host == "localhost"):
         return False, None
 
-    if not host_allowed_by_whitelist(host, cfg.remote_audio_domain_whitelist):
+    if (cfg.allow_remote_audio_url or not trusted_platform_url) and not host_allowed_by_whitelist(
+        host, cfg.remote_audio_domain_whitelist
+    ):
         return False, None
 
     port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
@@ -406,9 +435,13 @@ def detect_audio_format_bytes(data: bytes, suffix: str = "") -> str:
         if header[8:11] in (b"3gp", b"3g2"):
             return "3gp"
         return "m4a"
+    if header.startswith(b"\x30\x26\xb2\x75\x8e\x66\xcf\x11") and suffix.lower().lstrip(".") == "wma":
+        return "wma"
 
     ext = suffix.lower().lstrip(".")
-    if ext in {"mp3", "wav", "silk", "amr", "ogg", "opus", "aac", "m4a", "flac", "webm", "3gp"}:
+    if ext == "slk":
+        return "silk"
+    if ext in {"mp3", "wav", "silk", "amr", "ogg", "opus", "aac", "m4a", "flac", "webm", "3gp", "wma"}:
         return ext
     return "unknown"
 
@@ -979,7 +1012,7 @@ async def encode_audio_bytes(
             source_format="ogg",
         )
 
-    if fmt in {"amr", "ogg", "opus", "aac", "m4a", "flac", "webm", "3gp"}:
+    if fmt in {"amr", "ogg", "opus", "aac", "m4a", "flac", "webm", "3gp", "wma"}:
         if not ffmpeg_path:
             logger.warning(f"[HearVoice] 音频格式 {fmt} 需要 ffmpeg 转码，但未检测到可用 ffmpeg")
             return None
@@ -1025,15 +1058,22 @@ async def _read_bounded_response_bytes(resp: aiohttp.ClientResponse, max_bytes: 
     return bytes(buf)
 
 
-async def download_remote_audio_bytes(url: str, cfg: HearVoiceConfig) -> tuple[bytes | None, str]:
-    """Download remote HTTP(S) audio safely with SSRF checks, redirect validation, and size caps."""
+async def _download_remote_audio_with_status(
+    url: str,
+    cfg: HearVoiceConfig,
+    *,
+    trusted_platform_url: bool = False,
+) -> tuple[bytes | None, str, int | None, bool]:
+    """Download remote HTTP(S) audio safely, returning ``(data, suffix, status, blocked_by_guard)``."""
     max_bytes = cfg.max_audio_mb * 1024 * 1024
     current_url = url
 
     for _hop in range(_MAX_REDIRECT_HOPS + 1):
-        safe, target = await prepare_remote_target(current_url, cfg)
+        safe, target = await prepare_remote_target(
+            current_url, cfg, trusted_platform_url=trusted_platform_url
+        )
         if not safe or not target:
-            return None, ""
+            return None, "", None, True
 
         host = target["host"]
         ips = target["ips"]
@@ -1050,22 +1090,39 @@ async def download_remote_audio_bytes(url: str, cfg: HearVoiceConfig) -> tuple[b
                     if 300 <= resp.status < 400:
                         loc = resp.headers.get("Location", "").strip()
                         if not loc or _hop >= _MAX_REDIRECT_HOPS:
-                            return None, ""
+                            return None, "", resp.status, False
                         current_url = urljoin(current_url, loc)
                         continue
                     if resp.status != 200:
-                        return None, ""
+                        return None, "", resp.status, False
                     data = await _read_bounded_response_bytes(resp, max_bytes)
+                    if data is None:
+                        return None, "", 200, True
                     if not data:
-                        return None, ""
-                    suffix = os.path.splitext(urlparse(current_url).path)[1]
-                    return data, suffix
+                        return None, "", 200, False
+                    suffix = os.path.splitext(unquote(urlparse(current_url).path))[1]
+                    return data, suffix, 200, False
         except Exception:
-            return None, ""
+            return None, "", None, False
         finally:
             await resolver.close()
 
-    return None, ""
+    return None, "", None, False
+
+
+async def download_remote_audio_bytes(
+    url: str,
+    cfg: HearVoiceConfig,
+    *,
+    trusted_platform_url: bool = False,
+) -> tuple[bytes | None, str]:
+    """Download remote HTTP(S) audio safely with SSRF checks, redirect validation, and size caps."""
+    data, suffix, _, _ = await _download_remote_audio_with_status(
+        url, cfg, trusted_platform_url=trusted_platform_url
+    )
+    if not data:
+        return None, ""
+    return data, suffix
 
 
 async def download_trusted_loopback_url(url: str, cfg: HearVoiceConfig) -> tuple[bytes | None, str]:
@@ -1157,14 +1214,598 @@ def _extract_record_tokens(record_comp: Any) -> list[str]:
     return tokens
 
 
+def _get_onebot_call_action(event: Any) -> Any | None:
+    bot = getattr(event, "bot", None)
+    if bot is None:
+        return None
+    api = getattr(bot, "api", None)
+    call_action = getattr(api, "call_action", None)
+    if callable(call_action):
+        return call_action
+    call_action = getattr(bot, "call_action", None)
+    return call_action if callable(call_action) else None
+
+
+def _extract_event_group_id(event: Any) -> str:
+    if event is None:
+        return ""
+    getter = getattr(event, "get_group_id", None)
+    if callable(getter):
+        try:
+            gid = str(getter() or "").strip()
+            if gid:
+                return gid
+        except Exception:
+            pass
+    msg_obj = getattr(event, "message_obj", None)
+    if msg_obj is not None:
+        gid = str(getattr(msg_obj, "group_id", "") or "").strip()
+        if gid:
+            return gid
+        raw_msg = getattr(msg_obj, "raw_message", None)
+        if isinstance(raw_msg, dict):
+            raw_gid = raw_msg.get("group_id")
+            if raw_gid not in (None, "", 0, "0"):
+                return str(raw_gid).strip()
+    origin = str(getattr(event, "unified_msg_origin", "") or "")
+    if "GroupMessage" in origin or ":group:" in origin.lower():
+        parts = origin.split(":")
+        if len(parts) >= 3 and parts[-1].strip():
+            return parts[-1].strip()
+    return ""
+
+
+def _extract_event_user_id(event: Any, voice: VoiceSource) -> str:
+    if voice.source_kind == "quoted" and voice.reply_sender_id:
+        return voice.reply_sender_id
+    if event is None:
+        return ""
+    getter = getattr(event, "get_sender_id", None)
+    if callable(getter):
+        try:
+            uid = str(getter() or "").strip()
+            if uid:
+                return uid
+        except Exception:
+            pass
+    msg_obj = getattr(event, "message_obj", None)
+    if msg_obj is not None:
+        sender = getattr(msg_obj, "sender", None)
+        if sender is not None:
+            uid = str(getattr(sender, "user_id", "") or "").strip()
+            if uid:
+                return uid
+        raw_msg = getattr(msg_obj, "raw_message", None)
+        if isinstance(raw_msg, dict):
+            raw_uid = raw_msg.get("user_id")
+            if raw_uid not in (None, "", 0, "0"):
+                return str(raw_uid).strip()
+    return ""
+
+
+def _coerce_numeric_id(val: str) -> int | str:
+    s = (val or "").strip()
+    if s and (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+        return int(s)
+    return s
+
+
+def _coerce_positive_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return int(s)
+    return None
+
+
+def _coerce_busid(val: Any) -> int | str | None:
+    if isinstance(val, bool) or val in (None, ""):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        return int(s) if s.isdigit() else s
+    return None
+
+
+def _static_str_attr(obj: Any, attr: str) -> str:
+    """Read a plain string attribute without invoking property descriptors (e.g. File.file)."""
+    try:
+        val = inspect.getattr_static(obj, attr, None)
+    except Exception:
+        return ""
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _sanitize_display_filename(raw: str) -> str:
+    cleaned = _CTRL_SPACE_RE.sub(" ", str(raw or "")).strip()
+    if not cleaned:
+        return ""
+    base = os.path.basename(cleaned.replace("\\", "/").rstrip("/")).strip()
+    if len(base) > 120:
+        stem, ext = os.path.splitext(base)
+        base = f"{stem[: max(1, 120 - len(ext))]}{ext}"
+    return base
+
+
+def _extract_ref_basename_and_ext(ref: str) -> tuple[str, str]:
+    raw = str(ref or "").strip().strip('"').strip("'")
+    if not raw or raw.startswith(("base64://", "data:")):
+        return "", ""
+    if raw.startswith(("http://", "https://")):
+        path = unquote(urlparse(raw).path or "").rstrip("/")
+        base = os.path.basename(path)
+        return base, os.path.splitext(base)[1].lower()
+    if raw.startswith("file://"):
+        local = _file_uri_to_local_path(raw)
+        base = os.path.basename(local)
+        return base, os.path.splitext(base)[1].lower()
+    norm = raw.replace("\\", "/").rstrip("/")
+    base = os.path.basename(norm)
+    return base, os.path.splitext(base)[1].lower()
+
+
+def _match_audio_file_component(comp: Any) -> tuple[bool, str]:
+    """Return ``(is_audio_file, display_filename)`` without touching sync ``File.file``."""
+    data = getattr(comp, "data", None)
+    data_dict = data if isinstance(data, dict) else {}
+
+    name_candidates: list[str] = []
+    for raw in (
+        getattr(comp, "name", None),
+        data_dict.get("file_name"),
+        data_dict.get("name"),
+        data_dict.get("filename"),
+    ):
+        if isinstance(raw, str) and raw.strip():
+            name_candidates.append(raw.strip())
+
+    file_candidates: list[str] = []
+    for raw in (
+        getattr(comp, "file_", None),
+        getattr(comp, "path", None),
+        _static_str_attr(comp, "file"),
+        data_dict.get("file_"),
+        data_dict.get("path"),
+        data_dict.get("file"),
+    ):
+        if isinstance(raw, str) and raw.strip():
+            file_candidates.append(raw.strip())
+
+    url_candidates: list[str] = []
+    for raw in (getattr(comp, "url", None), data_dict.get("url")):
+        if isinstance(raw, str) and raw.strip():
+            url_candidates.append(raw.strip())
+
+    mime_raw = ""
+    for raw in (
+        getattr(comp, "mime_type", None),
+        getattr(comp, "content_type", None),
+        getattr(comp, "mimetype", None),
+        data_dict.get("mime_type"),
+        data_dict.get("content_type"),
+        data_dict.get("mimetype"),
+    ):
+        if isinstance(raw, str) and raw.strip():
+            mime_raw = raw.strip().lower().split(";", 1)[0].strip()
+            break
+
+    display_name = ""
+    detected_ext = ""
+    for group in (name_candidates, file_candidates, url_candidates):
+        for ref in group:
+            base, ext = _extract_ref_basename_and_ext(ref)
+            if base and not display_name:
+                display_name = _sanitize_display_filename(base)
+            if ext and not detected_ext:
+                detected_ext = ext
+        if detected_ext:
+            break
+
+    if not detected_ext:
+        return False, ""
+
+    if detected_ext in _AUDIO_FILE_EXTS:
+        return True, display_name or f"audio{detected_ext}"
+    if detected_ext == ".webm" and mime_raw.startswith("audio/"):
+        return True, display_name or "audio.webm"
+    return False, ""
+
+
+@dataclass
+class _FileMeta:
+    """Async-safe extracted metadata for a ``File`` audio component."""
+
+    filename: str = ""
+    suffix: str = ""
+    inline_refs: list[str] = field(default_factory=list)
+    local_refs: list[str] = field(default_factory=list)
+    url_refs: list[str] = field(default_factory=list)
+    file_id: str = ""
+    file_size: int | None = None
+    busid: int | str | None = None
+    file_hash: str = ""
+
+
+def _add_file_ref(meta: _FileMeta, raw: Any) -> None:
+    if not isinstance(raw, str):
+        return
+    ref = raw.strip().strip('"').strip("'")
+    if not ref:
+        return
+    if ref.startswith(("base64://", "data:")):
+        if ref not in meta.inline_refs:
+            meta.inline_refs.append(ref)
+    elif ref.startswith(("http://", "https://")):
+        if ref not in meta.url_refs:
+            meta.url_refs.append(ref)
+    else:
+        if ref not in meta.local_refs:
+            meta.local_refs.append(ref)
+
+
+def _merge_raw_onebot_file_segment(meta: _FileMeta, seg_data: dict[str, Any]) -> None:
+    if not meta.file_id:
+        for k in ("file_id", "id"):
+            val = seg_data.get(k)
+            if isinstance(val, str) and val.strip():
+                meta.file_id = val.strip()
+                break
+    if meta.file_size is None:
+        for k in ("file_size", "size"):
+            parsed = _coerce_positive_int(seg_data.get(k))
+            if parsed is not None:
+                meta.file_size = parsed
+                break
+    if meta.busid is None:
+        for k in ("busid", "bus_id"):
+            parsed = _coerce_busid(seg_data.get(k))
+            if parsed is not None:
+                meta.busid = parsed
+                break
+    if not meta.file_hash:
+        for k in ("file_hash", "hash"):
+            val = seg_data.get(k)
+            if isinstance(val, str) and val.strip():
+                meta.file_hash = val.strip()
+                break
+    if not meta.filename:
+        for k in ("file_name", "name", "file"):
+            val = seg_data.get(k)
+            if isinstance(val, str) and val.strip():
+                meta.filename = _sanitize_display_filename(val)
+                break
+    raw_url = seg_data.get("url")
+    if isinstance(raw_url, str) and raw_url.strip().startswith(("http://", "https://")):
+        _add_file_ref(meta, raw_url)
+
+
+def _match_onebot_file_segment_in_chain(
+    chain: Any, meta: _FileMeta
+) -> dict[str, Any] | None:
+    if not isinstance(chain, (list, tuple)):
+        return None
+    file_segments: list[dict[str, Any]] = []
+    for seg in chain:
+        if not isinstance(seg, dict):
+            continue
+        if str(seg.get("type") or "").lower() != "file":
+            continue
+        sdata = seg.get("data")
+        if isinstance(sdata, dict):
+            file_segments.append(sdata)
+    if not file_segments:
+        return None
+
+    target_name = meta.filename.lower()
+    for sdata in file_segments:
+        seg_url = str(sdata.get("url") or "").strip()
+        if seg_url and seg_url in meta.url_refs:
+            return sdata
+    if target_name:
+        for sdata in file_segments:
+            for key in ("file_name", "name", "file"):
+                cand = _sanitize_display_filename(str(sdata.get(key) or "")).lower()
+                if cand and cand == target_name:
+                    return sdata
+    if len(file_segments) == 1:
+        return file_segments[0]
+    return None
+
+
+def _extract_file_metadata(event: Any, voice: VoiceSource) -> _FileMeta:
+    """Extract async-safe ``File`` refs and OneBot identity metadata without reading ``File.file``."""
+    comp = voice.component
+    meta = _FileMeta(filename=_sanitize_display_filename(voice.filename))
+    data = getattr(comp, "data", None)
+    data_dict = data if isinstance(data, dict) else {}
+
+    if not meta.filename:
+        for raw in (
+            getattr(comp, "name", None),
+            data_dict.get("file_name"),
+            data_dict.get("name"),
+            data_dict.get("filename"),
+        ):
+            if isinstance(raw, str) and raw.strip():
+                meta.filename = _sanitize_display_filename(raw)
+                break
+
+    # Safe ref extraction: NEVER invoke AstrBot's sync File.file property!
+    for raw in (
+        getattr(comp, "file_", None),
+        getattr(comp, "path", None),
+        _static_str_attr(comp, "file"),
+        getattr(comp, "url", None),
+        data_dict.get("file_"),
+        data_dict.get("path"),
+        data_dict.get("url"),
+    ):
+        _add_file_ref(meta, raw)
+
+    # Plain filename inside data["file"] (e.g. "demo.mp3") is only treated as a local ref
+    # if it actually looks like a path or URI; bare names stay as filename metadata.
+    raw_data_file = data_dict.get("file")
+    if isinstance(raw_data_file, str) and raw_data_file.strip():
+        stripped_df = raw_data_file.strip()
+        if stripped_df.startswith(("http://", "https://", "base64://", "data:", "file://")) or _looks_like_filesystem_path(stripped_df):
+            _add_file_ref(meta, stripped_df)
+
+    for key in ("file_id", "id"):
+        val = getattr(comp, key, None)
+        if isinstance(val, str) and val.strip():
+            meta.file_id = val.strip()
+            break
+    if not meta.file_id:
+        for key in ("file_id", "id"):
+            val = data_dict.get(key)
+            if isinstance(val, str) and val.strip():
+                meta.file_id = val.strip()
+                break
+
+    for key in ("file_size", "size"):
+        parsed = _coerce_positive_int(getattr(comp, key, None))
+        if parsed is not None:
+            meta.file_size = parsed
+            break
+    if meta.file_size is None:
+        for key in ("file_size", "size"):
+            parsed = _coerce_positive_int(data_dict.get(key))
+            if parsed is not None:
+                meta.file_size = parsed
+                break
+
+    for key in ("busid", "bus_id"):
+        parsed = _coerce_busid(getattr(comp, key, None))
+        if parsed is not None:
+            meta.busid = parsed
+            break
+    if meta.busid is None:
+        for key in ("busid", "bus_id"):
+            parsed = _coerce_busid(data_dict.get(key))
+            if parsed is not None:
+                meta.busid = parsed
+                break
+
+    for key in ("file_hash", "hash"):
+        val = getattr(comp, key, None)
+        if isinstance(val, str) and val.strip():
+            meta.file_hash = val.strip()
+            break
+    if not meta.file_hash:
+        for key in ("file_hash", "hash"):
+            val = data_dict.get(key)
+            if isinstance(val, str) and val.strip():
+                meta.file_hash = val.strip()
+                break
+
+    # Recover OneBot fields dropped by adapter conversion on direct File messages.
+    if voice.source_kind == "direct" and event is not None:
+        raw_msg = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if isinstance(raw_msg, dict):
+            matched = _match_onebot_file_segment_in_chain(raw_msg.get("message"), meta)
+            if matched is not None:
+                _merge_raw_onebot_file_segment(meta, matched)
+
+    # Recover QQ FTN file_id from query param (e.g. ?fname=/5fb5dc9c-...) when absent.
+    if not meta.file_id:
+        for u in meta.url_refs:
+            try:
+                qs = parse_qs(urlparse(u).query)
+            except Exception:
+                continue
+            for qk in ("file_id", "fname"):
+                vals = qs.get(qk)
+                if not vals:
+                    continue
+                cand = (vals[0] or "").strip()
+                if not cand:
+                    continue
+                if qk == "file_id" or cand.startswith("/"):
+                    meta.file_id = cand
+                    break
+            if meta.file_id:
+                break
+
+    # Determine canonical audio extension for decoding fallback when download URL lacks a suffix.
+    for ref in (meta.filename, *meta.local_refs, *meta.url_refs):
+        _, ext = _extract_ref_basename_and_ext(ref)
+        if ext:
+            meta.suffix = ext
+            break
+
+    return meta
+
+
+async def _enrich_quoted_file_meta_via_get_msg(
+    call_action: Any,
+    voice: VoiceSource,
+    meta: _FileMeta,
+) -> None:
+    """Best-effort OneBot ``get_msg`` lookup to recover ``file_id``/``busid``/``file_size`` on quoted Files."""
+    if voice.source_kind != "quoted" or not voice.reply_message_id:
+        return
+    try:
+        res = await call_action("get_msg", message_id=_coerce_numeric_id(voice.reply_message_id))
+    except Exception:
+        return
+    if not isinstance(res, dict):
+        return
+    inner = res.get("data")
+    payload = inner if isinstance(inner, dict) and inner else res
+    matched = _match_onebot_file_segment_in_chain(payload.get("message"), meta)
+    if matched is not None:
+        _merge_raw_onebot_file_segment(meta, matched)
+
+
+async def _call_onebot_file_fallback(
+    event: Any,
+    voice: VoiceSource,
+    meta: _FileMeta,
+    cfg: HearVoiceConfig,
+) -> tuple[bytes | None, str]:
+    """Resolve OneBot ``File`` audio via ``get_group_file_url`` / ``get_private_file_url`` BEFORE ``get_file``."""
+    if not cfg.enable_get_record_fallback:
+        return None, ""
+    call_action = _get_onebot_call_action(event)
+    if call_action is None:
+        return None, ""
+
+    if not meta.file_id and voice.source_kind == "quoted" and voice.reply_message_id:
+        await _enrich_quoted_file_meta_via_get_msg(call_action, voice, meta)
+
+    max_bytes = cfg.max_audio_mb * 1024 * 1024
+    if meta.file_size is not None and meta.file_size > max_bytes:
+        logger.warning(
+            f"[HearVoice] 音频文件体积超限 ({meta.file_size} bytes > {max_bytes} bytes, "
+            f"name={meta.filename or 'unknown'})，下载前已拒收"
+        )
+        return None, ""
+
+    group_id = _extract_event_group_id(event)
+    user_id = _extract_event_user_id(event, voice)
+
+    attempts: list[tuple[str, dict[str, Any]]] = []
+    if group_id and meta.file_id:
+        gid_val = _coerce_numeric_id(group_id)
+        if meta.busid is not None:
+            attempts.append(
+                (
+                    "get_group_file_url",
+                    {"group_id": gid_val, "file_id": meta.file_id, "busid": meta.busid},
+                )
+            )
+        else:
+            attempts.append(
+                ("get_group_file_url", {"group_id": gid_val, "file_id": meta.file_id})
+            )
+            attempts.append(
+                (
+                    "get_group_file_url",
+                    {"group_id": gid_val, "file_id": meta.file_id, "busid": 102},
+                )
+            )
+    elif not group_id and meta.file_id:
+        priv_params: dict[str, Any] = {"file_id": meta.file_id}
+        if user_id:
+            priv_params["user_id"] = _coerce_numeric_id(user_id)
+        priv_params["file_hash"] = meta.file_hash
+        attempts.append(("get_private_file_url", priv_params))
+        if len(priv_params) > 1:
+            attempts.append(("get_private_file_url", {"file_id": meta.file_id}))
+
+    fallback_tokens: list[str] = []
+    for tok in (meta.file_id, meta.filename):
+        if tok and tok not in fallback_tokens:
+            fallback_tokens.append(tok)
+    for token in fallback_tokens[:2]:
+        attempts.append(("get_file", {"file_id": token}))
+        attempts.append(("get_file", {"file": token}))
+
+    for action, params in attempts:
+        try:
+            result = await call_action(action, **params)
+        except Exception:
+            continue
+        if isinstance(result, str) and result.strip():
+            result = {"url": result.strip()}
+        if not isinstance(result, dict):
+            continue
+
+        data_inner = result.get("data")
+        if isinstance(data_inner, str) and data_inner.strip():
+            target_str = data_inner.strip()
+            if target_str.startswith(("http://", "https://")):
+                host = urlparse(target_str).hostname or ""
+                if is_loopback_host(host):
+                    data_bytes, suffix = await download_trusted_loopback_url(target_str, cfg)
+                else:
+                    data_bytes, suffix = await download_remote_audio_bytes(
+                        target_str, cfg, trusted_platform_url=True
+                    )
+                if data_bytes:
+                    return data_bytes, suffix or meta.suffix
+            else:
+                remapped = remap_local_path(target_str, cfg)
+                if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
+                    raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
+                    if raw_bytes and len(raw_bytes) <= max_bytes:
+                        return raw_bytes, os.path.splitext(remapped)[1] or meta.suffix
+            continue
+
+        lookup = data_inner if isinstance(data_inner, dict) and data_inner else result
+
+        b64 = str(lookup.get("base64", "") or "").strip()
+        if b64 and len(b64) <= (max_bytes * 4) // 3 + 64:
+            try:
+                decoded = await asyncio.to_thread(base64.b64decode, b64)
+                if decoded and len(decoded) <= max_bytes:
+                    return decoded, meta.suffix
+            except Exception:
+                pass
+
+        for key in ("url", "file", "path", "file_path", "localPath", "local_path", "filename"):
+            target = lookup.get(key)
+            if not target or not isinstance(target, str):
+                continue
+            target = target.strip()
+            if not target:
+                continue
+            if target.startswith(("http://", "https://")):
+                host = urlparse(target).hostname or ""
+                if is_loopback_host(host):
+                    data_bytes, suffix = await download_trusted_loopback_url(target, cfg)
+                else:
+                    data_bytes, suffix = await download_remote_audio_bytes(
+                        target, cfg, trusted_platform_url=True
+                    )
+                if data_bytes:
+                    return data_bytes, suffix or meta.suffix
+                continue
+            if target.startswith("file://"):
+                target = _file_uri_to_local_path(target)
+            remapped = remap_local_path(target, cfg)
+            if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
+                raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
+                if raw_bytes and len(raw_bytes) <= max_bytes:
+                    return raw_bytes, os.path.splitext(remapped)[1] or meta.suffix
+
+    return None, ""
+
+
 async def _call_onebot_fallback(event: Any, record_comp: Any, cfg: HearVoiceConfig) -> tuple[bytes | None, str]:
     """Try OneBot/NapCat get_record, then get_file if needed, returning (bytes, suffix)."""
     if not cfg.enable_get_record_fallback:
         return None, ""
-    bot = getattr(event, "bot", None)
-    api = getattr(bot, "api", None)
-    call_action = getattr(api, "call_action", None)
-    if not callable(call_action):
+    call_action = _get_onebot_call_action(event)
+    if call_action is None:
         return None, ""
 
     tokens = _extract_record_tokens(record_comp)
@@ -1189,9 +1830,9 @@ async def _call_onebot_fallback(event: Any, record_comp: Any, cfg: HearVoiceConf
         data_inner = result.get("data")
         if isinstance(data_inner, str) and data_inner.strip():
             remapped = remap_local_path(data_inner.strip(), cfg)
-            if is_safe_local_audio_path(remapped, cfg):
+            if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
                 raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
-                if raw_bytes:
+                if raw_bytes and len(raw_bytes) <= max_bytes:
                     return raw_bytes, os.path.splitext(remapped)[1]
             continue
 
@@ -1225,9 +1866,9 @@ async def _call_onebot_fallback(event: Any, record_comp: Any, cfg: HearVoiceConf
             if target.startswith("file://"):
                 target = _file_uri_to_local_path(target)
             remapped = remap_local_path(target, cfg)
-            if is_safe_local_audio_path(remapped, cfg):
+            if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
                 raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
-                if raw_bytes:
+                if raw_bytes and len(raw_bytes) <= max_bytes:
                     return raw_bytes, os.path.splitext(remapped)[1]
 
     return None, ""
@@ -1287,6 +1928,151 @@ async def _wait_for_local_path(path: str, wait_sec: float) -> bool:
     return False
 
 
+async def _resolve_file_audio(
+    event: Any,
+    voice: VoiceSource,
+    cfg: HearVoiceConfig,
+    *,
+    ffmpeg_path: str = "",
+) -> ResolvedAudio | None:
+    """Resolve and normalize a ``File`` audio attachment safely without sync ``File.file`` access."""
+    max_bytes = cfg.max_audio_mb * 1024 * 1024
+    meta = _extract_file_metadata(event, voice)
+
+    # 0. Pre-download size ceiling check whenever platform metadata reports file_size.
+    if meta.file_size is not None and meta.file_size > max_bytes:
+        logger.warning(
+            f"[HearVoice] 音频文件体积超限 ({meta.file_size} bytes > {max_bytes} bytes, "
+            f"name={meta.filename or 'unknown'})，下载前已拒收"
+        )
+        return None
+
+    # 1. Inline base64:// or data: URI payloads
+    for ref in meta.inline_refs:
+        raw_bytes, suffix = await asyncio.to_thread(_decode_inline_base64_ref, ref, max_bytes)
+        if raw_bytes:
+            encoded = await encode_audio_bytes(
+                raw_bytes,
+                suffix=suffix or meta.suffix,
+                cfg=cfg,
+                ffmpeg_path=ffmpeg_path,
+                source_kind=voice.source_kind,
+            )
+            if encoded is not None:
+                return encoded
+
+    # 2. Existing local file paths / file:// URIs (e.g. comp.file_ already downloaded)
+    wait_budget_remaining = max(0.0, float(cfg.voice_file_wait_sec))
+    for ref in meta.local_refs:
+        candidate = _file_uri_to_local_path(ref) if ref.startswith("file://") else ref
+        remapped = remap_local_path(candidate, cfg)
+        wait = wait_budget_remaining if _looks_like_filesystem_path(ref) else 0.0
+        t0 = time.monotonic()
+        exists = await _wait_for_local_path(remapped, wait)
+        if wait > 0:
+            wait_budget_remaining = max(0.0, wait_budget_remaining - (time.monotonic() - t0))
+        if exists:
+            if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
+                raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
+                if raw_bytes and len(raw_bytes) <= max_bytes:
+                    encoded = await encode_audio_bytes(
+                        raw_bytes,
+                        suffix=os.path.splitext(remapped)[1] or meta.suffix,
+                        cfg=cfg,
+                        ffmpeg_path=ffmpeg_path,
+                        source_kind=voice.source_kind,
+                    )
+                    if encoded is not None:
+                        return encoded
+
+    # 3. Trusted platform File.url download (SSRF + bounded-byte guarded; works with allow_remote_audio_url=False)
+    had_refreshable_http_error = False
+    had_guard_block = False
+    for url_ref in meta.url_refs:
+        raw_bytes, dl_suffix, http_status, blocked = await _download_remote_audio_with_status(
+            url_ref, cfg, trusted_platform_url=True
+        )
+        if raw_bytes:
+            encoded = await encode_audio_bytes(
+                raw_bytes,
+                suffix=dl_suffix or meta.suffix,
+                cfg=cfg,
+                ffmpeg_path=ffmpeg_path,
+                source_kind=voice.source_kind,
+            )
+            if encoded is not None:
+                return encoded
+        if blocked:
+            had_guard_block = True
+        if http_status in _REFRESHABLE_HTTP_STATUSES:
+            had_refreshable_http_error = True
+
+    # 4. OneBot file-URL refresh (get_group_file_url / get_private_file_url BEFORE get_file)
+    if (not meta.url_refs or had_refreshable_http_error or (not had_guard_block and meta.file_id)):
+        raw_bytes, ob_suffix = await _call_onebot_file_fallback(event, voice, meta, cfg)
+        if raw_bytes:
+            encoded = await encode_audio_bytes(
+                raw_bytes,
+                suffix=ob_suffix or meta.suffix,
+                cfg=cfg,
+                ffmpeg_path=ffmpeg_path,
+                source_kind=voice.source_kind,
+            )
+            if encoded is not None:
+                return encoded
+
+    # 5. Async comp.get_file() fallback for non-OneBot platforms (TG/Discord/Lark/WebChat)
+    #    Skipped if our SSRF or max_audio_mb guard already rejected the URL!
+    if not had_guard_block:
+        get_file_fn = getattr(voice.component, "get_file", None)
+        if callable(get_file_fn):
+            try:
+                res = get_file_fn()
+                if inspect.isawaitable(res):
+                    res = await res
+            except Exception as exc:
+                logger.warning(
+                    f"[HearVoice] 音频文件 get_file() 获取失败 "
+                    f"(name={meta.filename or 'unknown'}): {type(exc).__name__}"
+                )
+                res = ""
+            if isinstance(res, str) and res.strip():
+                ref = res.strip()
+                if ref.startswith(("http://", "https://")):
+                    raw_bytes, dl_suffix, _, _ = await _download_remote_audio_with_status(
+                        ref, cfg, trusted_platform_url=True
+                    )
+                    if raw_bytes:
+                        encoded = await encode_audio_bytes(
+                            raw_bytes,
+                            suffix=dl_suffix or meta.suffix,
+                            cfg=cfg,
+                            ffmpeg_path=ffmpeg_path,
+                            source_kind=voice.source_kind,
+                        )
+                        if encoded is not None:
+                            return encoded
+                else:
+                    candidate = _file_uri_to_local_path(ref) if ref.startswith("file://") else ref
+                    remapped = remap_local_path(candidate, cfg)
+                    if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
+                        raw_bytes = await asyncio.to_thread(
+                            _read_file_bounded_sync, remapped, max_bytes
+                        )
+                        if raw_bytes and len(raw_bytes) <= max_bytes:
+                            encoded = await encode_audio_bytes(
+                                raw_bytes,
+                                suffix=os.path.splitext(remapped)[1] or meta.suffix,
+                                cfg=cfg,
+                                ffmpeg_path=ffmpeg_path,
+                                source_kind=voice.source_kind,
+                            )
+                            if encoded is not None:
+                                return encoded
+
+    return None
+
+
 async def resolve_voice_audio(
     event: Any,
     voice: VoiceSource,
@@ -1294,7 +2080,10 @@ async def resolve_voice_audio(
     *,
     ffmpeg_path: str = "",
 ) -> ResolvedAudio | None:
-    """Resolve and normalize a single Record component into encoded audio bytes."""
+    """Resolve and normalize a single Record or audio File component into encoded audio bytes."""
+    if voice.source_component_kind == "file":
+        return await _resolve_file_audio(event, voice, cfg, ffmpeg_path=ffmpeg_path)
+
     max_bytes = cfg.max_audio_mb * 1024 * 1024
     refs = _candidate_refs(voice.component)
 
@@ -1370,7 +2159,7 @@ async def resolve_audio_ref(
 
 def _component_type_name(comp: Any) -> str:
     cname = type(comp).__name__
-    if cname in ("Record", "Reply", "Plain"):
+    if cname in ("Record", "Reply", "Plain", "File"):
         return cname
     ctype = getattr(comp, "type", None)
     val = getattr(ctype, "value", ctype)
@@ -1381,9 +2170,10 @@ def extract_voice_sources(
     event: Any,
     *,
     handle_quoted_voice: bool = True,
+    handle_audio_files: bool = True,
     max_count: int = 3,
 ) -> list[VoiceSource]:
-    """Collect direct and quoted Record components in order without mutating the chain."""
+    """Collect direct and quoted Record / audio File components in order without mutating the chain."""
     getter = getattr(event, "get_messages", None)
     messages: list[Any] = []
     if callable(getter):
@@ -1403,15 +2193,38 @@ def extract_voice_sources(
     seen_ids: set[int] = set()
     limit = max(1, max_count)
 
-    # Direct voice segments take priority over quoted Reply.chain segments.
+    # Direct voice / audio-file segments take priority over quoted Reply.chain segments.
     for comp in messages:
         if len(found) >= limit:
             break
-        if _component_type_name(comp) == "Record":
+        ctype = _component_type_name(comp)
+        if ctype == "Record":
             cid = id(comp)
             if cid not in seen_ids:
                 seen_ids.add(cid)
-                found.append(VoiceSource(index=len(found), component=comp, source_kind="direct"))
+                found.append(
+                    VoiceSource(
+                        index=len(found),
+                        component=comp,
+                        source_kind="direct",
+                        source_component_kind="record",
+                    )
+                )
+        elif handle_audio_files and ctype == "File":
+            is_audio, filename = _match_audio_file_component(comp)
+            if is_audio:
+                cid = id(comp)
+                if cid not in seen_ids:
+                    seen_ids.add(cid)
+                    found.append(
+                        VoiceSource(
+                            index=len(found),
+                            component=comp,
+                            source_kind="direct",
+                            source_component_kind="file",
+                            filename=filename,
+                        )
+                    )
 
     if handle_quoted_voice and len(found) < limit:
         for comp in messages:
@@ -1432,7 +2245,8 @@ def extract_voice_sources(
                 for qcomp in chain:
                     if len(found) >= limit:
                         break
-                    if _component_type_name(qcomp) == "Record":
+                    qtype = _component_type_name(qcomp)
+                    if qtype == "Record":
                         qcid = id(qcomp)
                         if qcid not in seen_ids:
                             seen_ids.add(qcid)
@@ -1443,8 +2257,26 @@ def extract_voice_sources(
                                     source_kind="quoted",
                                     reply_sender_id=reply_sender,
                                     reply_message_id=reply_msg_id,
+                                    source_component_kind="record",
                                 )
                             )
+                    elif handle_audio_files and qtype == "File":
+                        is_audio, filename = _match_audio_file_component(qcomp)
+                        if is_audio:
+                            qcid = id(qcomp)
+                            if qcid not in seen_ids:
+                                seen_ids.add(qcid)
+                                found.append(
+                                    VoiceSource(
+                                        index=len(found),
+                                        component=qcomp,
+                                        source_kind="quoted",
+                                        reply_sender_id=reply_sender,
+                                        reply_message_id=reply_msg_id,
+                                        source_component_kind="file",
+                                        filename=filename,
+                                    )
+                                )
     return found
 
 

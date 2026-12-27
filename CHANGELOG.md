@@ -1,5 +1,13 @@
 # 更新日志
 
+## 0.5.0
+
+### 新增：直发与引用音频文件（`File`）转写
+- **配置开关 `handle_audio_files`（识别音频文件，默认 `true`）**：向后兼容开启直发与 `Reply` 引用消息中的音频文件附件识别，覆盖 `.mp3` / `.wav` / `.m4a` / `.flac` / `.ogg` / `.opus` / `.aac` / `.amr` / `.silk` / `.slk` / `.wma`（并补充 `.wma` 本地白名单与转码支持），严格排除 `.html` / `.zip` / `.mp4` / `.bin` 及非纯音频 `.webm`。
+- **异步安全引用提取与下载前体积门控**：对 `File` 组件仅检查 `file_` / `url` / `name` 与元数据，绝不在事件循环内触发 AstrBot 同步 `File.file` 属性；存在 `file_size` 时在下载前即按 `max_audio_mb` 拦截超限文件，并在非 OneBot 平台安全支持 `await comp.get_file()` 回退。
+- **受信任平台文件直链与 OneBot 文件 URL 刷新**：支持在保持全局 `allow_remote_audio_url=false` 的前提下安全下载平台 `File.url` 与 OneBot 刷新返回的文件直链（全程保留私网/回环 SSRF 拦截、DNS 固定解析、重定向校验与流式字节上限）；当 `File.url` 缺失或返回 HTTP `401`/`403`/`404`/`410` 时，自动按群聊/私聊优先调用 OneBot `get_group_file_url` / `get_private_file_url`（必要时经 `get_msg` 补全引用消息 `file_id`），优先于 `get_file` 兜底。
+- **阶段 1 区分前缀与阶段 2 精准占位清理**：音频文件转写结果以 `[音频文件 <name>]: ...` / `[引用音频文件 <name>]: ...` 写入消息链并在 `astrbot_stt_transcripts` 导出 `component_kind` 与 `filename`；阶段 2 `_clean_req_audio_attachments()` 精准移除已转写音频文件对应的 `[File Attachment(?: in quoted message)?: name <name>, path ...]`（含 `Audio File Attachment` / `unavailable` 变体）及对应 `req.audio_urls` 条目，同时保留同轮非音频文档附件。
+
 ## 0.4.0
 
 ### 陪伴生态协同增强（Tier B）

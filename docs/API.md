@@ -26,7 +26,7 @@
    - 仅当阶段 1 对该事件成功完成转写（`_hear_voice_done=True` / `_gemini_stt_done=True` 且状态为 `"ok"`）时激活：
      - **Gemini `rich` 声学分析路径**：将 `rich` 模式的 6 项声学分析（原话、语气/情绪、说话人/音色、语速/停顿、环境音、大意总结）、语音来源标记（直发 vs 引用）和说话人元信息打包为 `TextPart(text=...).mark_as_temp()`（即 `_no_save=True`）追加到 `req.extra_user_content_parts`（若最小调用桩无 `extra_user_content_parts` 属性，则追加带 `_no_save=True` 的临时消息至 `req.contexts`）。
      - **纯转写引擎路径（`deepseek_asr` / `openai_whisper`）**：即使全局配置 `output_mode="rich"`，只要最终由纯转写引擎成功完成，本插件绝不编造 6 项声学模板，也不注入任何空的 `[语音转写分析]` 临时 `TextPart`，仅以干净纯原话 `[语音消息]: <text>` 进入消息链与 `req.prompt`。
-     - **冗余附件清理**：无论由哪个引擎转写成功，都会自动清理当轮 `req.audio_urls` 与 `req.extra_user_content_parts` 中的 `[Audio Attachment: ...]`、`[Audio Attachment in quoted message: ...]`、`[Voice unavailable]` 与残留 `audio_url` / `input_audio` 块，绝不原地篡改历史 `req.contexts`，完整保护系统提示词与多轮对话 KV-Cache。
+     - **冗余附件清理**：无论由哪个引擎转写成功，都会自动清理当轮 `req.audio_urls` 与 `req.extra_user_content_parts` 中的 `[Audio Attachment: ...]`、`[Audio Attachment in quoted message: ...]`、`[Voice unavailable]`、已转写音频文件对应的 `[File Attachment(?: in quoted message)?: name <name>, path ...]` 与残留 `audio_url` / `input_audio` 块（保留同消息中的非音频文档附件），绝不原地篡改历史 `req.contexts`，完整保护系统提示词与多轮对话 KV-Cache。
      - **防抖保留与多语音去重**：阶段 2 通过有界短时会话缓冲跨防抖合并保留语音声学线索，并在 `on_llm_request(priority=240000)` 清理多语音场景下重复的 `[语音消息转写：...]` 临时块。
 
 ---
@@ -40,6 +40,7 @@
 - **格式规范**：
   - 单条直发语音：`[语音消息]: <纯原话>`（多条时依次为 `[语音消息 1]: ...`、`[语音消息 2]: ...`）。
   - 单条引用语音：`[引用语音消息]: <纯原话>`（多条时依次为 `[引用语音消息 1]: ...`）。
+  - 直发音频文件：`[音频文件 <文件名>]: <纯原话>`；引用音频文件：`[引用音频文件 <文件名>]: <纯原话>`。
   - 同步更新 `event.message_str` 与 `event.message_obj.message_str`：若原消息仅含语音则直接置为上述文本；若同时附带用户文字（如 `@机器人 听一下`），则在原文字后以 `\n` 追加，保留原有唤醒前缀。
 
 ---
@@ -69,6 +70,8 @@
 {
     "index": 0,                    # 语音序号（按 direct -> quoted 扫描顺序）
     "source": "direct",            # "direct"（直发）| "quoted"（引用）
+    "component_kind": "record",    # "record"（语音消息）| "file"（音频文件附件）
+    "filename": "",                # 音频文件附件名（如 "demo.mp3"），普通语音为空串
     "transcript": "明天记得带伞",   # 严格为提取后的纯原话文本
     "rich_text": "1) 原话转写：...", # Gemini rich 模式下为 6 项完整分析；simple 或 DeepSeek ASR/Whisper 下为空串
     "emotion": "轻快、略带提醒",     # 2) 语气/情绪（纯转写引擎为空串）
