@@ -24,9 +24,9 @@
    `@filter.on_llm_request(priority=300000)`
    - 早于 `private_companion` (`250000` / `-1000000`) 与 `memory_companion` (`-20`) 执行。
    - 仅当阶段 1 对该事件成功完成转写（`_hear_voice_done=True` / `_gemini_stt_done=True` 且状态为 `"ok"`）时激活：
-     - **Gemini `rich` 声学分析路径**：将 `rich` 模式的 6 项声学分析（原话、语气/情绪、说话人/音色、语速/停顿、环境音、大意总结）、语音来源标记（直发 vs 引用）和说话人元信息打包为 `TextPart(text=...).mark_as_temp()`（即 `_no_save=True`）追加到 `req.extra_user_content_parts`（若最小调用桩无 `extra_user_content_parts` 属性，则追加带 `_no_save=True` 的临时消息至 `req.contexts`）。
+     - **Gemini `rich` 声学分析路径**：将 `rich` 模式的 6 项声学分析（原话、语气/情绪、说话人/音色、语速/停顿、环境音、大意总结）、语音来源标记（直发 vs 引用）和说话人元信息打包为 `TextPart(text=...).mark_as_temp()`（即 `_no_save=True`）仅追加到 `req.extra_user_content_parts`；若调用对象缺少可写的 `extra_user_content_parts` 列表则安全跳过注入，绝不原地修改历史 `req.contexts` 以完整保护多轮对话 KV-Cache。
      - **纯转写引擎路径（`deepseek_asr` / `openai_whisper`）**：即使全局配置 `output_mode="rich"`，只要最终由纯转写引擎成功完成，本插件绝不编造 6 项声学模板，也不注入任何空的 `[语音转写分析]` 临时 `TextPart`，仅以干净纯原话 `[语音消息]: <text>` 进入消息链与 `req.prompt`。
-     - **冗余附件清理**：无论由哪个引擎转写成功，都会自动清理当轮 `req.audio_urls` 与 `req.extra_user_content_parts` 中的 `[Audio Attachment: ...]`、`[Audio Attachment in quoted message: ...]`、`[Voice unavailable]`、已转写音频文件对应的 `[File Attachment(?: in quoted message)?: name <name>, path ...]` 与残留 `audio_url` / `input_audio` 块（保留同消息中的非音频文档附件），绝不原地篡改历史 `req.contexts`，完整保护系统提示词与多轮对话 KV-Cache。
+     - **冗余附件清理**：无论由哪个引擎转写成功，都会自动清理当轮 `req.audio_urls` 与 `req.extra_user_content_parts` 中的 `[Audio Attachment: ...]`、`[Audio Attachment in quoted message: ...]`、`[Voice unavailable]`、已转写音频文件对应的 `[File Attachment(?: in quoted message)?: name <name>, path ...]`（含 `Audio File Attachment`、`unavailable` 与 `(too large to load inline)` 变体）及残留 `audio_url` / `input_audio` 块（保留同消息中的非音频文档附件），绝不原地篡改历史 `req.contexts`，完整保护系统提示词与多轮对话 KV-Cache。
      - **防抖保留与多语音去重**：阶段 2 通过有界短时会话缓冲跨防抖合并保留语音声学线索，并在 `on_llm_request(priority=240000)` 清理多语音场景下重复的 `[语音消息转写：...]` 临时块。
 
 ---
@@ -75,6 +75,7 @@
     "transcript": "明天记得带伞",   # 严格为提取后的纯原话文本
     "rich_text": "1) 原话转写：...", # Gemini rich 模式下为 6 项完整分析；simple 或 DeepSeek ASR/Whisper 下为空串
     "emotion": "轻快、略带提醒",     # 2) 语气/情绪（纯转写引擎为空串）
+    "emotion_tag": "轻快/提醒",     # 4–12 字极简情绪微标（供群聊潜水缓冲与长期记忆留痕；纯转写或无人声为空串）
     "speaker": "单人女声，普通话",   # 3) 说话人/音色（纯转写引擎为空串）
     "speed": "语速适中，句尾上扬",   # 4) 语速/停顿（纯转写引擎为空串）
     "ambient": "室内安静",          # 5) 环境音（纯转写引擎为空串）

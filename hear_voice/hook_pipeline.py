@@ -103,7 +103,10 @@ _AUDIO_ATTACHMENT_RE = re.compile(
 )
 _FILE_ATTACHMENT_RE = re.compile(
     r"^\[(?:(?:Audio\s+)?File\s+Attachment(?:\s+in\s+quoted\s+message)?)"
-    r"(?:\s+unavailable)?:\s*name\s+(?P<name>.+?)(?:,\s*path\s+(?P<path>.+))?\]$",
+    r"(?:\s+unavailable|\s*\(too\s+large\s+to\s+load\s+inline\))?"
+    r":\s*name\s+(?P<name>.+?)"
+    r"(?:,\s*path\s+(?P<path>.+?)(?:,\s*(?:size|duration)\b[^\]]*)?|"
+    r",\s*(?:size|duration|bytes|reason)\b[^\]]*)?\]$",
     re.IGNORECASE,
 )
 _ASTRBOT_UNSAFE_FILENAME_CHARS = '<>:"/\\|?*'

@@ -1148,7 +1148,7 @@ async def download_trusted_loopback_url(url: str, cfg: HearVoiceConfig) -> tuple
                 data = await _read_bounded_response_bytes(resp, max_bytes)
                 if not data:
                     return None, ""
-                suffix = os.path.splitext(parsed.path)[1]
+                suffix = os.path.splitext(unquote(parsed.path))[1]
                 return data, suffix
     except Exception:
         return None, ""
@@ -1303,16 +1303,27 @@ def _coerce_positive_int(val: Any) -> int | None:
 
 
 def _coerce_busid(val: Any) -> int | str | None:
-    if isinstance(val, bool) or val in (None, ""):
+    if isinstance(val, bool) or val in (None, "", 0, "0"):
         return None
     if isinstance(val, int):
-        return val
+        return val if val > 0 else None
     if isinstance(val, str):
         s = val.strip()
         if not s:
             return None
-        return int(s) if s.isdigit() else s
+        if s.isdigit():
+            parsed = int(s)
+            return parsed if parsed > 0 else None
+        return s
     return None
+
+
+def _prefer_audio_suffix(candidate_suffix: str, fallback_suffix: str) -> str:
+    """Prefer ``candidate_suffix`` only when it is in ``_AUDIO_FILE_EXTS``; otherwise keep ``fallback_suffix``."""
+    cand = str(candidate_suffix or "").strip().lower()
+    if cand in _AUDIO_FILE_EXTS:
+        return cand
+    return str(fallback_suffix or "").strip().lower()
 
 
 def _static_str_attr(obj: Any, attr: str) -> str:
@@ -1482,6 +1493,10 @@ def _merge_raw_onebot_file_segment(meta: _FileMeta, seg_data: dict[str, Any]) ->
             if isinstance(val, str) and val.strip():
                 meta.filename = _sanitize_display_filename(val)
                 break
+    if not meta.suffix and meta.filename:
+        _, ext = _extract_ref_basename_and_ext(meta.filename)
+        if ext in _AUDIO_FILE_EXTS or ext == ".webm":
+            meta.suffix = ext
     raw_url = seg_data.get("url")
     if isinstance(raw_url, str) and raw_url.strip().startswith(("http://", "https://")):
         _add_file_ref(meta, raw_url)
@@ -1504,6 +1519,12 @@ def _match_onebot_file_segment_in_chain(
     if not file_segments:
         return None
 
+    if meta.file_id:
+        for sdata in file_segments:
+            for key in ("file_id", "id"):
+                cand_id = str(sdata.get(key) or "").strip()
+                if cand_id and cand_id == meta.file_id:
+                    return sdata
     target_name = meta.filename.lower()
     for sdata in file_segments:
         seg_url = str(sdata.get("url") or "").strip()
@@ -1637,7 +1658,7 @@ def _extract_file_metadata(event: Any, voice: VoiceSource) -> _FileMeta:
     # Determine canonical audio extension for decoding fallback when download URL lacks a suffix.
     for ref in (meta.filename, *meta.local_refs, *meta.url_refs):
         _, ext = _extract_ref_basename_and_ext(ref)
-        if ext:
+        if ext in _AUDIO_FILE_EXTS or ext == ".webm":
             meta.suffix = ext
             break
 
@@ -1670,17 +1691,31 @@ async def _call_onebot_file_fallback(
     voice: VoiceSource,
     meta: _FileMeta,
     cfg: HearVoiceConfig,
+    *,
+    url_refresh_needed: bool = False,
 ) -> tuple[bytes | None, str]:
-    """Resolve OneBot ``File`` audio via ``get_group_file_url`` / ``get_private_file_url`` BEFORE ``get_file``."""
+    """Resolve OneBot ``File`` audio via ``get_msg`` enrichment + ``get_group_file_url`` / ``get_private_file_url`` BEFORE ``get_file``."""
     if not cfg.enable_get_record_fallback:
         return None, ""
     call_action = _get_onebot_call_action(event)
     if call_action is None:
         return None, ""
 
+    group_id = _extract_event_group_id(event)
+    user_id = _extract_event_user_id(event, voice)
+
     prior_urls = set(meta.url_refs)
-    if not meta.file_id and voice.source_kind == "quoted" and voice.reply_message_id:
-        await _enrich_quoted_file_meta_via_get_msg(call_action, voice, meta)
+    if voice.source_kind == "quoted" and voice.reply_message_id:
+        needs_meta_enrich = (
+            not meta.file_id
+            or meta.file_size is None
+            or (bool(group_id) and meta.busid is None)
+            or (not group_id and not meta.file_hash)
+            or url_refresh_needed
+            or not meta.url_refs
+        )
+        if needs_meta_enrich:
+            await _enrich_quoted_file_meta_via_get_msg(call_action, voice, meta)
 
     max_bytes = cfg.max_audio_mb * 1024 * 1024
     if meta.file_size is not None and meta.file_size > max_bytes:
@@ -1702,10 +1737,7 @@ async def _call_onebot_file_fallback(
                 fresh_url, cfg, trusted_platform_url=True
             )
         if data_bytes:
-            return data_bytes, suffix or meta.suffix
-
-    group_id = _extract_event_group_id(event)
-    user_id = _extract_event_user_id(event, voice)
+            return data_bytes, _prefer_audio_suffix(suffix, meta.suffix)
 
     attempts: list[tuple[str, dict[str, Any]]] = []
     if group_id and meta.file_id:
@@ -1766,13 +1798,13 @@ async def _call_onebot_file_fallback(
                         target_str, cfg, trusted_platform_url=True
                     )
                 if data_bytes:
-                    return data_bytes, suffix or meta.suffix
+                    return data_bytes, _prefer_audio_suffix(suffix, meta.suffix)
             else:
                 remapped = remap_local_path(target_str, cfg)
                 if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
                     raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
                     if raw_bytes and len(raw_bytes) <= max_bytes:
-                        return raw_bytes, os.path.splitext(remapped)[1] or meta.suffix
+                        return raw_bytes, _prefer_audio_suffix(os.path.splitext(remapped)[1], meta.suffix)
             continue
 
         lookup = data_inner if isinstance(data_inner, dict) and data_inner else result
@@ -1802,7 +1834,7 @@ async def _call_onebot_file_fallback(
                         target, cfg, trusted_platform_url=True
                     )
                 if data_bytes:
-                    return data_bytes, suffix or meta.suffix
+                    return data_bytes, _prefer_audio_suffix(suffix, meta.suffix)
                 continue
             if target.startswith("file://"):
                 target = _file_uri_to_local_path(target)
@@ -1810,7 +1842,7 @@ async def _call_onebot_file_fallback(
             if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
                 raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
                 if raw_bytes and len(raw_bytes) <= max_bytes:
-                    return raw_bytes, os.path.splitext(remapped)[1] or meta.suffix
+                    return raw_bytes, _prefer_audio_suffix(os.path.splitext(remapped)[1], meta.suffix)
 
     return None, ""
 
@@ -1968,7 +2000,7 @@ async def _resolve_file_audio(
         if raw_bytes:
             encoded = await encode_audio_bytes(
                 raw_bytes,
-                suffix=suffix or meta.suffix,
+                suffix=_prefer_audio_suffix(suffix, meta.suffix),
                 cfg=cfg,
                 ffmpeg_path=ffmpeg_path,
                 source_kind=voice.source_kind,
@@ -1992,7 +2024,7 @@ async def _resolve_file_audio(
                 if raw_bytes and len(raw_bytes) <= max_bytes:
                     encoded = await encode_audio_bytes(
                         raw_bytes,
-                        suffix=os.path.splitext(remapped)[1] or meta.suffix,
+                        suffix=_prefer_audio_suffix(os.path.splitext(remapped)[1], meta.suffix),
                         cfg=cfg,
                         ffmpeg_path=ffmpeg_path,
                         source_kind=voice.source_kind,
@@ -2010,7 +2042,7 @@ async def _resolve_file_audio(
         if raw_bytes:
             encoded = await encode_audio_bytes(
                 raw_bytes,
-                suffix=dl_suffix or meta.suffix,
+                suffix=_prefer_audio_suffix(dl_suffix, meta.suffix),
                 cfg=cfg,
                 ffmpeg_path=ffmpeg_path,
                 source_kind=voice.source_kind,
@@ -2022,13 +2054,19 @@ async def _resolve_file_audio(
         if http_status in _REFRESHABLE_HTTP_STATUSES:
             had_refreshable_http_error = True
 
-    # 4. OneBot file-URL refresh (get_group_file_url / get_private_file_url BEFORE get_file)
+    # 4. OneBot file-URL refresh (get_msg enrichment + get_group_file_url / get_private_file_url BEFORE get_file)
     if (not meta.url_refs or had_refreshable_http_error or (not had_guard_block and meta.file_id)):
-        raw_bytes, ob_suffix = await _call_onebot_file_fallback(event, voice, meta, cfg)
+        raw_bytes, ob_suffix = await _call_onebot_file_fallback(
+            event,
+            voice,
+            meta,
+            cfg,
+            url_refresh_needed=(not meta.url_refs or had_refreshable_http_error),
+        )
         if raw_bytes:
             encoded = await encode_audio_bytes(
                 raw_bytes,
-                suffix=ob_suffix or meta.suffix,
+                suffix=_prefer_audio_suffix(ob_suffix, meta.suffix),
                 cfg=cfg,
                 ffmpeg_path=ffmpeg_path,
                 source_kind=voice.source_kind,
@@ -2060,7 +2098,7 @@ async def _resolve_file_audio(
                     if raw_bytes:
                         encoded = await encode_audio_bytes(
                             raw_bytes,
-                            suffix=dl_suffix or meta.suffix,
+                            suffix=_prefer_audio_suffix(dl_suffix, meta.suffix),
                             cfg=cfg,
                             ffmpeg_path=ffmpeg_path,
                             source_kind=voice.source_kind,
@@ -2077,7 +2115,9 @@ async def _resolve_file_audio(
                         if raw_bytes and len(raw_bytes) <= max_bytes:
                             encoded = await encode_audio_bytes(
                                 raw_bytes,
-                                suffix=os.path.splitext(remapped)[1] or meta.suffix,
+                                suffix=_prefer_audio_suffix(
+                                    os.path.splitext(remapped)[1], meta.suffix
+                                ),
                                 cfg=cfg,
                                 ffmpeg_path=ffmpeg_path,
                                 source_kind=voice.source_kind,

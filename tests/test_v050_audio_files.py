@@ -396,10 +396,11 @@ async def test_expired_http_status_triggers_onebot_get_group_file_url_before_get
     assert resolved.source_kind == "quoted"
     assert requested_urls == [expired_url, fresh_url]
     assert actions_called == [
+        ("get_msg", {"message_id": -100002}),
         (
             "get_group_file_url",
             {"group_id": 800001, "file_id": "/sample-fid-2", "busid": 102},
-        )
+        ),
     ]
     assert f_quoted.sync_file_property_accessed is False
 
@@ -786,6 +787,281 @@ async def test_pipeline_stage1_and_stage2_direct_and_quoted_audio_file_cleanup(t
         "file",
     ]
 
+    assert pipe_plain is not None
     await pipe.shutdown()
     await pipe_disabled.shutdown()
     await pipe_plain.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_quoted_file_with_existing_file_id_still_enriches_via_get_msg_for_fresh_url_busid_hash_and_size():
+    """Quoted File with pre-populated file_id (e.g. ?fname=/<uuid> or adapter File(file_id=...)) must still enrich via get_msg."""
+    cfg = HearVoiceConfig.from_mapping({"allow_remote_audio_url": False, "max_audio_mb": 2, "voice_file_wait_sec": 0})
+    mp3_payload = make_mp3_bytes()
+
+    # 1. Realistic FTN URL with ?fname=/<uuid> (populates meta.file_id) where get_msg refreshes URL -> 0 extra RPC!
+    expired_ftn = "https://cdn.example.com/ftn_handler/OLD/?fname=/uuid-group-1"
+    fresh_ftn = "https://cdn.example.com/ftn_handler/FRESH/?fname=/uuid-group-1"
+    actions_1: list[tuple[str, dict]] = []
+
+    async def _call_1(action: str, **params):
+        actions_1.append((action, dict(params)))
+        if action == "get_msg":
+            return {
+                "data": {
+                    "message": [
+                        {
+                            "type": "file",
+                            "data": {
+                                "name": "clip.mp3",
+                                "file_id": "/uuid-group-1",
+                                "busid": 104,
+                                "file_size": len(mp3_payload),
+                                "url": fresh_ftn,
+                            },
+                        }
+                    ]
+                }
+            }
+        raise AssertionError(f"Unexpected extra RPC {action} when get_msg already refreshed URL")
+
+    ev_1 = FakeEvent(
+        messages=[Reply(id="-200001", sender_id="30001", chain=[File(name="clip.mp3", url=expired_ftn)])],
+        group_id="800001",
+        bot=types.SimpleNamespace(api=types.SimpleNamespace(call_action=_call_1)),
+    )
+    urls_1: list[str] = []
+    with patch("hear_voice.audio_resolver.resolve_host_ips", AsyncMock(return_value=["93.184.216.34"])), patch(
+        "hear_voice.audio_resolver.aiohttp.ClientSession",
+        lambda *a, **kw: _RoutingSession(
+            lambda u: _FakeResp(403) if u == expired_ftn else _FakeResp(200, mp3_payload),
+            urls_1,
+        ),
+    ):
+        res_1 = await resolve_voice_audio(ev_1, extract_voice_sources(ev_1)[0], cfg)
+    assert res_1 is not None and res_1.mime_type == "audio/mpeg"
+    assert actions_1 == [("get_msg", {"message_id": -200001})]
+    assert urls_1 == [expired_ftn, fresh_ftn]
+
+    # 2. Group temp file (?fname=/<uuid>, busid=104): get_msg returns stale URL + busid=104 -> passes busid=104!
+    expired_temp = "https://cdn.example.com/ftn_handler/STALE_TEMP/?fname=/uuid-temp-104"
+    fresh_temp = "https://cdn.example.com/ftn_handler/FRESH_TEMP/?fname=/uuid-temp-104"
+    actions_2: list[tuple[str, dict]] = []
+
+    async def _call_2(action: str, **params):
+        actions_2.append((action, dict(params)))
+        if action == "get_msg":
+            return {
+                "data": {
+                    "message": [
+                        {
+                            "type": "file",
+                            "data": {
+                                "name": "temp_voice.mp3",
+                                "file_id": "/uuid-temp-104",
+                                "busid": 104,
+                                "file_size": len(mp3_payload),
+                                "url": expired_temp,
+                            },
+                        }
+                    ]
+                }
+            }
+        if action == "get_group_file_url":
+            return {"data": {"url": fresh_temp}}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    ev_2 = FakeEvent(
+        messages=[Reply(id="-200002", sender_id="30001", chain=[File(name="temp_voice.mp3", url=expired_temp)])],
+        group_id="800001",
+        bot=types.SimpleNamespace(api=types.SimpleNamespace(call_action=_call_2)),
+    )
+    urls_2: list[str] = []
+    with patch("hear_voice.audio_resolver.resolve_host_ips", AsyncMock(return_value=["93.184.216.34"])), patch(
+        "hear_voice.audio_resolver.aiohttp.ClientSession",
+        lambda *a, **kw: _RoutingSession(
+            lambda u: _FakeResp(403) if u == expired_temp else _FakeResp(200, mp3_payload),
+            urls_2,
+        ),
+    ):
+        res_2 = await resolve_voice_audio(ev_2, extract_voice_sources(ev_2)[0], cfg)
+    assert res_2 is not None
+    assert actions_2 == [
+        ("get_msg", {"message_id": -200002}),
+        ("get_group_file_url", {"group_id": 800001, "file_id": "/uuid-temp-104", "busid": 104}),
+    ]
+
+    # 3. Private quoted File(file_id=...) missing file_hash recovers file_hash via get_msg!
+    fresh_priv = "https://cdn.example.com/ftn_handler/PRIV_HASH_OK/"
+    actions_3: list[tuple[str, dict]] = []
+
+    async def _call_3(action: str, **params):
+        actions_3.append((action, dict(params)))
+        if action == "get_msg":
+            return {
+                "data": {
+                    "message": [
+                        {
+                            "type": "file",
+                            "data": {
+                                "name": "private_memo.mp3",
+                                "file_id": "/priv-uuid-9",
+                                "file_hash": "hash-recovered-xyz",
+                                "file_size": len(mp3_payload),
+                            },
+                        }
+                    ]
+                }
+            }
+        if action == "get_private_file_url":
+            return {"data": {"url": fresh_priv}}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    ev_3 = FakeEvent(
+        messages=[
+            Reply(
+                id="-200003",
+                sender_id="55502",
+                chain=[File(name="private_memo.mp3", url="", file_id="/priv-uuid-9")],
+            )
+        ],
+        group_id="",
+        sender_id="55501",
+        bot=types.SimpleNamespace(api=types.SimpleNamespace(call_action=_call_3)),
+    )
+    urls_3: list[str] = []
+    with patch("hear_voice.audio_resolver.resolve_host_ips", AsyncMock(return_value=["93.184.216.34"])), patch(
+        "hear_voice.audio_resolver.aiohttp.ClientSession",
+        lambda *a, **kw: _RoutingSession(lambda _u: _FakeResp(200, mp3_payload), urls_3),
+    ):
+        res_3 = await resolve_voice_audio(ev_3, extract_voice_sources(ev_3)[0], cfg)
+    assert res_3 is not None
+    assert actions_3 == [
+        ("get_msg", {"message_id": -200003}),
+        (
+            "get_private_file_url",
+            {"file_id": "/priv-uuid-9", "user_id": 55502, "file_hash": "hash-recovered-xyz"},
+        ),
+    ]
+
+    # 4. Quoted FTN file whose get_msg reveals oversized file_size is rejected before downloading fresh URL!
+    oversized_bytes = 5 * 1024 * 1024
+    actions_4: list[str] = []
+
+    async def _call_4(action: str, **params):
+        actions_4.append(action)
+        if action == "get_msg":
+            return {
+                "data": {
+                    "message": [
+                        {
+                            "type": "file",
+                            "data": {
+                                "name": "huge.mp3",
+                                "file_id": "/uuid-huge",
+                                "busid": 102,
+                                "file_size": oversized_bytes,
+                                "url": "https://cdn.example.com/ftn_handler/FRESH_HUGE/",
+                            },
+                        }
+                    ]
+                }
+            }
+        raise AssertionError(f"Should not call {action} after oversized get_msg check")
+
+    ev_4 = FakeEvent(
+        messages=[
+            Reply(
+                id="-200004",
+                sender_id="30001",
+                chain=[File(name="huge.mp3", url="https://cdn.example.com/ftn_handler/OLD_HUGE/?fname=/uuid-huge")],
+            )
+        ],
+        group_id="800001",
+        bot=types.SimpleNamespace(api=types.SimpleNamespace(call_action=_call_4)),
+    )
+    urls_4: list[str] = []
+    with patch("hear_voice.audio_resolver.resolve_host_ips", AsyncMock(return_value=["93.184.216.34"])), patch(
+        "hear_voice.audio_resolver.aiohttp.ClientSession",
+        lambda *a, **kw: _RoutingSession(lambda _u: _FakeResp(403), urls_4),
+    ):
+        res_4 = await resolve_voice_audio(ev_4, extract_voice_sources(ev_4)[0], cfg)
+    assert res_4 is None
+    assert actions_4 == ["get_msg"]
+    assert urls_4 == ["https://cdn.example.com/ftn_handler/OLD_HUGE/?fname=/uuid-huge"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "weird_url",
+    [
+        "https://cdn.example.com/download.php?id=42",
+        "https://cdn.example.com/object/payload.bin",
+        "https://cdn.example.com/api/v1.0",
+    ],
+)
+async def test_non_audio_url_suffix_does_not_shadow_wma_meta_suffix(weird_url: str):
+    """Non-audio URL suffixes (.php/.bin/.0) must never shadow meta.suffix (.wma) for ASF detection."""
+    cfg = HearVoiceConfig.from_mapping({"allow_remote_audio_url": False, "voice_file_wait_sec": 0})
+    wma_bytes = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11" + b"\x00" * 32
+    f_wma = File(name="recording.wma", url=weird_url)
+    ev = FakeEvent(messages=[f_wma], group_id="800001")
+    seen_urls: list[str] = []
+
+    with patch("hear_voice.audio_resolver.resolve_host_ips", AsyncMock(return_value=["93.184.216.34"])), patch(
+        "hear_voice.audio_resolver.aiohttp.ClientSession",
+        lambda *a, **kw: _RoutingSession(lambda _u: _FakeResp(200, wma_bytes), seen_urls),
+    ), patch(
+        "hear_voice.audio_resolver._transcode_bytes_with_ffmpeg",
+        new=AsyncMock(return_value=make_mp3_bytes()),
+    ) as mock_ff:
+        resolved = await resolve_voice_audio(ev, extract_voice_sources(ev)[0], cfg, ffmpeg_path="ffmpeg")
+
+    assert resolved is not None
+    assert resolved.audio_format == "mp3"
+    assert mock_ff.await_count == 1
+    assert mock_ff.call_args.kwargs.get("input_suffix") == ".wma"
+
+
+@pytest.mark.asyncio
+async def test_stage2_cleans_too_large_to_load_inline_audio_file_placeholders(tmp_path: Path):
+    """Stage 2 strips [Audio File Attachment(?: in quoted message)? (too large to load inline): name <name>, ...]."""
+    mp3_path = tmp_path / "long_clip.mp3"
+    mp3_path.write_bytes(make_mp3_bytes())
+
+    ctx = FakeContext({"g1": FakeChatProvider(provider_id="g1")})
+    cfg = HearVoiceConfig.from_mapping(
+        {
+            "provider_id": "g1",
+            "output_mode": "simple",
+            "local_audio_allowed_dirs": [str(tmp_path)],
+            "voice_file_wait_sec": 0,
+            "enable_temp_cleanup": False,
+        }
+    )
+    pipe = HearVoicePipeline(ctx, cfg, client=_StubRichClient("完整转写内容"), ffmpeg_path="")
+    ev = FakeEvent(
+        messages=[Reply(id="-300001", sender_id="20001", chain=[File(name="long_clip.mp3", file_=str(mp3_path))])],
+        group_id="800001",
+    )
+    async for _ in pipe.process_message_event(ev):
+        pass
+
+    req = ProviderRequest(
+        prompt="听一下",
+        audio_urls=[],
+        extra_user_content_parts=[
+            TextPart(text="[Audio File Attachment (too large to load inline): name long_clip.mp3, size 18.5 MB]"),
+            TextPart(
+                text="[Audio File Attachment in quoted message (too large to load inline): name long_clip.mp3, size 18.5 MB]"
+            ),
+            TextPart(text="[File Attachment: name keep_me.pdf, path /tmp/keep_me.pdf]"),
+        ],
+    )
+    await pipe.process_llm_request(ev, req)
+    assert ev.get_extra(EXTRA_HEAR_VOICE_AUDIO_CLEANED) is True
+    all_texts = [p.text for p in req.extra_user_content_parts]
+    assert not any("too large to load inline" in t for t in all_texts)
+    non_temp_texts = [p.text for p in req.extra_user_content_parts if not getattr(p, "_no_save", False)]
+    assert non_temp_texts == ["[File Attachment: name keep_me.pdf, path /tmp/keep_me.pdf]"]
+    await pipe.shutdown()
