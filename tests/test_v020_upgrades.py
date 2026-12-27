@@ -161,7 +161,7 @@ async def test_resolve_endpoint_preserves_custom_headers_and_provider_thinking_c
         model="gemini-3.5-flash-lite",
     )
     provider.provider_config["custom_headers"] = {
-        "X-Relay-Channel": "kazusa-fast",
+        "X-Relay-Channel": "flash-fast",
         "Authorization": "Bearer should-not-override-api-key",
     }
     provider.provider_config["custom_extra_body"] = {"reasoning_effort": "medium"}
@@ -170,7 +170,7 @@ async def test_resolve_endpoint_preserves_custom_headers_and_provider_thinking_c
 
     ep = await resolve_endpoint(ctx, cfg)
     assert ep is not None
-    assert dict(ep.custom_headers)["X-Relay-Channel"] == "kazusa-fast"
+    assert dict(ep.custom_headers)["X-Relay-Channel"] == "flash-fast"
     assert dict(ep.provider_thinking_config)["reasoning_effort"] == "medium"
 
     client = GeminiClient(cfg)
@@ -191,7 +191,7 @@ async def test_resolve_endpoint_preserves_custom_headers_and_provider_thinking_c
     text, err = await client.transcribe_with_error(audio, instruction="转写", endpoint=ep)
     assert err == ""
     assert text == "测试透传"
-    assert sess.calls[0]["headers"]["X-Relay-Channel"] == "kazusa-fast"
+    assert sess.calls[0]["headers"]["X-Relay-Channel"] == "flash-fast"
     assert sess.calls[0]["headers"]["Authorization"] == "Bearer sk-sta1n-secret"
     # Follow mode passed through provider's own reasoning_effort="medium" untouched!
     assert sess.calls[0]["json"]["reasoning_effort"] == "medium"
@@ -215,10 +215,10 @@ async def test_skip_self_quoted_tts_voice_and_keep_direct_voice():
         async def close(self) -> None:
             return None
 
-    ctx = FakeContext({"AlmoonsGemini-1": FakeChatProvider()})
+    ctx = FakeContext({"gemini-vision-main": FakeChatProvider()})
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "output_mode": "simple",
             "skip_self_quoted_voice": True,
             "temp_cleanup_interval_sec": 0,
@@ -227,11 +227,11 @@ async def test_skip_self_quoted_tts_voice_and_keep_direct_voice():
     client = _CountingClient()
     pipe = HearVoicePipeline(ctx, cfg, client=client)
 
-    # Case 1: Only quoting Kazusa's own TTS voice -> skipped cleanly, 0 API calls, no failure status
+    # Case 1: Only quoting the bot's own TTS voice -> skipped cleanly, 0 API calls, no failure status
     bot_reply = Reply(id="tts-1", sender_id="99999", chain=[Record(file=make_data_uri_wav())])
     ev_only_bot = FakeEvent(
-        messages=[bot_reply, Plain("（和纱叹气声）")],
-        message_str="（和纱叹气声）",
+        messages=[bot_reply, Plain("（轻声叹气）")],
+        message_str="（轻声叹气）",
         group_id="228397848",
         sender_id="302578963",
         self_id="99999",
@@ -241,7 +241,7 @@ async def test_skip_self_quoted_tts_voice_and_keep_direct_voice():
     assert client.calls == 0
     assert ev_only_bot.get_extra(EXTRA_HEAR_VOICE_STATUS) is None
 
-    # Case 2: Quoting Kazusa's own TTS voice PLUS a direct voice -> transcribes only the direct voice
+    # Case 2: Quoting the bot's own TTS voice PLUS a direct voice -> transcribes only the direct voice
     ev_mixed = FakeEvent(
         messages=[bot_reply, Record(file=make_data_uri_wav(duration_ms=120))],
         group_id="228397848",
@@ -331,10 +331,10 @@ async def test_sha256_persistent_sqlite_and_lru_transcript_cache(tmp_path):
 @pytest.mark.asyncio
 async def test_engine_cache_hit_skips_api_and_ffmpeg_compression(tmp_path):
     db_file = tmp_path / "engine_cache.sqlite3"
-    ctx = FakeContext({"AlmoonsGemini-1": FakeChatProvider()})
+    ctx = FakeContext({"gemini-vision-main": FakeChatProvider()})
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "output_mode": "simple",
             "enable_transcript_cache": True,
             "cache_db_path": str(db_file),
@@ -506,10 +506,10 @@ async def test_scheme_a_openai_compat_ogg_transcode_and_input_audio_400_match():
 
 @pytest.mark.asyncio
 async def test_multi_voice_single_message_runs_in_parallel_preserving_order():
-    ctx = FakeContext({"AlmoonsGemini-1": FakeChatProvider()})
+    ctx = FakeContext({"gemini-vision-main": FakeChatProvider()})
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "output_mode": "simple",
             "stt_max_concurrency": 3,
             "enable_transcript_cache": False,
@@ -662,10 +662,10 @@ def test_silk_magic_does_not_misdetect_mp3_id3_tags_and_local_ext_hygiene(tmp_pa
 
 @pytest.mark.asyncio
 async def test_multi_voice_dedup_with_private_companion_and_debounce_stage2_preservation():
-    ctx = FakeContext({"AlmoonsGemini-1": FakeChatProvider()})
+    ctx = FakeContext({"gemini-vision-main": FakeChatProvider()})
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "output_mode": "rich",
             "enable_transcript_cache": False,
             "temp_cleanup_interval_sec": 0,

@@ -69,10 +69,10 @@ class _RichStubClient:
 @pytest.mark.asyncio
 async def test_private_companion_position_and_memory_companion_clean_capture():
     """Verify dual _hear_voice_* + _gemini_stt_* aliases + astrbot_stt_transcripts contract."""
-    ctx = FakeContext({"AlmoonsGemini-1": FakeChatProvider()})
+    ctx = FakeContext({"gemini-vision-main": FakeChatProvider()})
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "output_mode": "rich",
             "temp_cleanup_interval_sec": 0,
         }
@@ -185,12 +185,12 @@ class _FailingStubClient:
 @pytest.mark.asyncio
 async def test_companion_notify_pass_and_default_pass_failure_handoff_contract():
     """Verify both default pass and notify_pass keep downstream private_companion unblocked."""
-    ctx_primary = FakeContext({"AlmoonsGemini-1": FakeChatProvider()})
+    ctx_primary = FakeContext({"gemini-vision-main": FakeChatProvider()})
 
     # 1) Default on_stt_fail="pass": silent, no send_message, non-hijacking flags set
     cfg_pass = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "enable_fallback": False,
             "temp_cleanup_interval_sec": 0,
         }
@@ -214,7 +214,7 @@ async def test_companion_notify_pass_and_default_pass_failure_handoff_contract()
     # 2) notify_pass primary path
     cfg_np = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "enable_fallback": False,
             "on_stt_fail": "notify_pass",
             "temp_cleanup_interval_sec": 0,
@@ -251,7 +251,7 @@ async def test_companion_non_hijacking_contract_with_deepseek_fallback_and_cache
     """Verify private, group passthrough, cache_only, and DeepSeek fallback maintain companion contract."""
     ctx = FakeContext(
         {
-            "AlmoonsGemini-1": FakeChatProvider(),
+            "gemini-vision-main": FakeChatProvider(),
             "deepseek/deepseek-flash": FakeChatProvider(
                 provider_id="deepseek/deepseek-flash",
                 provider_type="openai_chat_completion",
@@ -295,7 +295,7 @@ async def test_companion_non_hijacking_contract_with_deepseek_fallback_and_cache
     ):
         cfg = HearVoiceConfig.from_mapping(
             {
-                "provider_id": "AlmoonsGemini-1",
+                "provider_id": "gemini-vision-main",
                 "fallback_provider_id": "deepseek/deepseek-flash",
                 "output_mode": "rich",
                 "group_voice_reply_probability": prob,

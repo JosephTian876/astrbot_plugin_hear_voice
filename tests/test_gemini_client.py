@@ -27,15 +27,15 @@ from tests.conftest import LOG_WARNING, FakeChatProvider, FakeContext
 @pytest.mark.asyncio
 async def test_resolve_endpoint_from_astrbot_provider_preserves_model_and_proxy():
     provider = FakeChatProvider(
-        provider_id="AlmoonsGemini-1",
+        provider_id="gemini-vision-main",
         provider_type="googlegenai_chat_completion",
         api_base="https://api.starbridge.zone",
         api_key="sk-provider-secret-9999",
         model="［抗截断］gemini-3.8-flash",
         proxy="http://127.0.0.1:12450",
     )
-    ctx = FakeContext({"AlmoonsGemini-1": provider})
-    cfg = HearVoiceConfig.from_mapping({"provider_id": "AlmoonsGemini-1"})
+    ctx = FakeContext({"gemini-vision-main": provider})
+    cfg = HearVoiceConfig.from_mapping({"provider_id": "gemini-vision-main"})
     ep = await resolve_endpoint(ctx, cfg)
     assert ep is not None
     assert ep.engine_kind == "gemini"
@@ -48,7 +48,7 @@ async def test_resolve_endpoint_from_astrbot_provider_preserves_model_and_proxy(
 
     summary = GeminiClient.safe_endpoint_summary(ep)
     assert "sk-provider-secret-9999" not in summary
-    assert "provider:AlmoonsGemini-1" in summary
+    assert "provider:gemini-vision-main" in summary
 
 
 @pytest.mark.asyncio
@@ -197,7 +197,7 @@ async def test_client_gemini_native_retries_and_filters_thoughts():
                         "content": {
                             "parts": [
                                 {"thought": True, "text": "HIDDEN_THOUGHT"},
-                                {"text": "你好呀，和纱"},
+                                {"text": "你好呀，小助手"},
                             ]
                         }
                     }
@@ -214,7 +214,7 @@ async def test_client_gemini_native_retries_and_filters_thoughts():
         )
         out = await client.transcribe(audio, instruction="transcribe", endpoint=ep)
 
-    assert out == "你好呀，和纱"
+    assert out == "你好呀，小助手"
     assert "HIDDEN_THOUGHT" not in out
     assert len(recorded) == 2
     assert recorded[0]["headers"]["x-goog-api-key"] == "sk-secret-key-0001"

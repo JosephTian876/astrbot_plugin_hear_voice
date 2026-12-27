@@ -104,7 +104,7 @@ class _StubClient:
 def _make_ctx() -> FakeContext:
     return FakeContext(
         {
-            "AlmoonsGemini-1": FakeChatProvider(),
+            "gemini-vision-main": FakeChatProvider(),
             "deepseek/deepseek-flash": FakeChatProvider(
                 provider_id="deepseek/deepseek-flash",
                 provider_type="openai_chat_completion",
@@ -138,7 +138,7 @@ async def test_rich_mode_two_stage_non_hijacking_dual_extras_and_record_preserve
     ctx = _make_ctx()
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "output_mode": "rich",
             "temp_cleanup_interval_sec": 0,
         }
@@ -231,7 +231,7 @@ async def test_pure_stt_deepseek_fallback_under_rich_mode_emits_no_template_or_e
     ctx = _make_ctx()
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "fallback_provider_id": "deepseek/deepseek-flash",
             "output_mode": "rich",
             "retry_times": 0,
@@ -308,7 +308,7 @@ async def test_default_on_stt_fail_pass_is_silent_zero_qq_messages_and_logs_reda
     ctx = _make_ctx()
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "enable_fallback": False,
             "temp_cleanup_interval_sec": 0,
         }
@@ -346,7 +346,7 @@ async def test_simple_mode_and_text_normalize_and_quoted_voice():
     ctx = _make_ctx()
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "output_mode": "simple",
             "enable_text_normalize": True,
             "temp_cleanup_interval_sec": 0,
@@ -358,7 +358,7 @@ async def test_simple_mode_and_text_normalize_and_quoted_voice():
     qrec = Record(file=make_data_uri_wav())
     reply = Reply(id="77", chain=[qrec])
     drec = Record(file=make_data_uri_wav())
-    event = FakeEvent(messages=[reply, Plain("和纱听下"), drec], message_str="和纱听下")
+    event = FakeEvent(messages=[reply, Plain("帮我听下"), drec], message_str="帮我听下")
 
     await _collect_stage1(pipe, event)
     assert event.requested_llm is False
@@ -375,7 +375,7 @@ async def test_simple_mode_and_text_normalize_and_quoted_voice():
     assert event.get_extra(EXTRA_HEAR_VOICE_HIJACKED) is False
     assert "[语音消息]: 你好呀！" in event.message_str
     assert "[引用语音消息]: 你好呀！" in event.message_str
-    assert event.message_str.startswith("和纱听下\n")
+    assert event.message_str.startswith("帮我听下\n")
     await pipe.shutdown()
 
 
@@ -386,7 +386,7 @@ async def test_whitelists_and_private_group_toggles():
 
     pipe_no_priv = HearVoicePipeline(
         ctx,
-        HearVoiceConfig.from_mapping({"provider_id": "AlmoonsGemini-1", "enable_private": False}),
+        HearVoiceConfig.from_mapping({"provider_id": "gemini-vision-main", "enable_private": False}),
         client=client,
     )
     ev_priv = FakeEvent(messages=[Record(file=make_data_uri_wav())], group_id="")
@@ -397,7 +397,7 @@ async def test_whitelists_and_private_group_toggles():
         ctx,
         HearVoiceConfig.from_mapping(
             {
-                "provider_id": "AlmoonsGemini-1",
+                "provider_id": "gemini-vision-main",
                 "group_whitelist": ["111"],
                 "user_whitelist": ["u1"],
                 "temp_cleanup_interval_sec": 0,
@@ -430,7 +430,7 @@ async def test_skip_already_transcribed_and_non_voice_and_commands():
     client = _StubClient("不会再调用")
     pipe = HearVoicePipeline(
         ctx,
-        HearVoiceConfig.from_mapping({"provider_id": "AlmoonsGemini-1", "temp_cleanup_interval_sec": 0}),
+        HearVoiceConfig.from_mapping({"provider_id": "gemini-vision-main", "temp_cleanup_interval_sec": 0}),
         client=client,
     )
 
@@ -470,7 +470,7 @@ async def test_concurrency_semaphore_caps_parallel_requests():
     ctx = _make_ctx()
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "stt_max_concurrency": 2,
             "output_mode": "simple",
             "temp_cleanup_interval_sec": 0,
@@ -507,7 +507,7 @@ async def test_failure_policies_pass_block_notify_notify_pass(caplog):
             ctx,
             HearVoiceConfig.from_mapping(
                 {
-                    "provider_id": "AlmoonsGemini-1",
+                    "provider_id": "gemini-vision-main",
                     "enable_fallback": False,
                     "on_stt_fail": policy,
                     "temp_cleanup_interval_sec": 0,
@@ -549,7 +549,7 @@ async def test_notify_pass_falls_back_to_event_send_when_send_message_unavailabl
         ctx_no_send,
         HearVoiceConfig.from_mapping(
             {
-                "provider_id": "AlmoonsGemini-1",
+                "provider_id": "gemini-vision-main",
                 "enable_fallback": False,
                 "on_stt_fail": "notify_pass",
                 "temp_cleanup_interval_sec": 0,
@@ -577,7 +577,7 @@ async def test_notify_pass_falls_back_to_event_send_when_send_message_unavailabl
         ctx_false,
         HearVoiceConfig.from_mapping(
             {
-                "provider_id": "AlmoonsGemini-1",
+                "provider_id": "gemini-vision-main",
                 "enable_fallback": False,
                 "on_stt_fail": "notify_pass",
                 "temp_cleanup_interval_sec": 0,
@@ -601,7 +601,7 @@ async def test_group_probability_zero_caches_context_without_stopping_event():
     ctx = _make_ctx()
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "output_mode": "simple",
             "group_voice_reply_probability": 0.0,
             "temp_cleanup_interval_sec": 0,
@@ -632,7 +632,7 @@ async def test_stage2_never_mutates_historical_contexts_when_extra_parts_missing
     ctx = _make_ctx()
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "output_mode": "rich",
             "temp_cleanup_interval_sec": 0,
         }
@@ -661,7 +661,7 @@ async def test_plugin_shell_lifecycle_and_terminate():
     plugin = plugin_main.HearVoicePlugin(
         ctx,
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "fallback_provider_id": "deepseek/deepseek-flash",
             "register_stt_provider": True,
             "stt_provider_id": "hear_voice_stt_shell",
@@ -678,7 +678,7 @@ async def test_production_info_summary_logged_redacted_when_debug_mode_false(cap
     ctx = _make_ctx()
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "output_mode": "simple",
             "debug_mode": False,
             "handle_quoted_voice": True,
@@ -729,7 +729,7 @@ async def test_show_transcript_sends_sideband_without_swallowing_core_llm_or_com
     ctx = _make_ctx()
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "output_mode": "simple",
             "show_transcript": True,
             "temp_cleanup_interval_sec": 0,
@@ -798,7 +798,7 @@ async def test_show_transcript_fallback_guards_woken_turns_and_allows_unwoken_fa
             ctx_broken,
             HearVoiceConfig.from_mapping(
                 {
-                    "provider_id": "AlmoonsGemini-1",
+                    "provider_id": "gemini-vision-main",
                     "output_mode": "simple",
                     "show_transcript": True,
                     "temp_cleanup_interval_sec": 0,
@@ -829,7 +829,7 @@ async def test_show_transcript_fallback_guards_woken_turns_and_allows_unwoken_fa
         ctx_false,
         HearVoiceConfig.from_mapping(
             {
-                "provider_id": "AlmoonsGemini-1",
+                "provider_id": "gemini-vision-main",
                 "output_mode": "simple",
                 "show_transcript": True,
                 "temp_cleanup_interval_sec": 0,
@@ -855,7 +855,7 @@ async def test_show_transcript_fallback_guards_woken_turns_and_allows_unwoken_fa
         ctx_no_send,
         HearVoiceConfig.from_mapping(
             {
-                "provider_id": "AlmoonsGemini-1",
+                "provider_id": "gemini-vision-main",
                 "output_mode": "simple",
                 "show_transcript": True,
                 "temp_cleanup_interval_sec": 0,
@@ -881,7 +881,7 @@ async def test_show_transcript_false_default_sends_nothing():
     ctx = _make_ctx()
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "output_mode": "simple",
             "temp_cleanup_interval_sec": 0,
         }
@@ -913,7 +913,7 @@ async def test_notify_pass_never_swallows_woken_turn_when_send_message_unavailab
         ctx_no_send,
         HearVoiceConfig.from_mapping(
             {
-                "provider_id": "AlmoonsGemini-1",
+                "provider_id": "gemini-vision-main",
                 "enable_fallback": False,
                 "on_stt_fail": "notify_pass",
                 "temp_cleanup_interval_sec": 0,

@@ -52,7 +52,7 @@ def test_resolve_engine_kind_auto_detection_and_explicit_overrides():
             "auto",
             provider_type="googlegenai_chat_completion",
             api_base="https://api.starbridge.zone",
-            provider_id="AlmoonsGemini-1",
+            provider_id="gemini-vision-main",
         )
         == "gemini"
     )
@@ -72,8 +72,8 @@ def test_resolve_engine_kind_auto_detection_and_explicit_overrides():
 async def test_resolve_primary_and_fallback_endpoints_from_providers():
     ctx = FakeContext(
         {
-            "AlmoonsGemini-1": FakeChatProvider(
-                provider_id="AlmoonsGemini-1",
+            "gemini-vision-main": FakeChatProvider(
+                provider_id="gemini-vision-main",
                 provider_type="googlegenai_chat_completion",
                 api_base="https://api.starbridge.zone",
                 api_key="sk-gem-key-1111",
@@ -91,7 +91,7 @@ async def test_resolve_primary_and_fallback_endpoints_from_providers():
     )
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "fallback_provider_id": "deepseek/deepseek-flash",
         }
     )
@@ -143,8 +143,8 @@ class _MultiRouteMockSession:
 async def test_primary_gemini_fails_seamlessly_falls_back_to_deepseek_asr(caplog):
     ctx = FakeContext(
         {
-            "AlmoonsGemini-1": FakeChatProvider(
-                provider_id="AlmoonsGemini-1",
+            "gemini-vision-main": FakeChatProvider(
+                provider_id="gemini-vision-main",
                 api_base="https://api.starbridge.zone",
                 api_key="sk-gem-secret-1111",
                 model="gemini-3.8-flash",
@@ -161,7 +161,7 @@ async def test_primary_gemini_fails_seamlessly_falls_back_to_deepseek_asr(caplog
     )
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "fallback_provider_id": "deepseek/deepseek-flash",
             "output_mode": "rich",
             "retry_times": 1,
@@ -218,8 +218,8 @@ async def test_primary_deepseek_fails_falls_back_to_gemini_rich_and_text_normali
                 model="deepseek-flash",
                 provider_source_id="deepseek",
             ),
-            "AlmoonsGemini-1": FakeChatProvider(
-                provider_id="AlmoonsGemini-1",
+            "gemini-vision-main": FakeChatProvider(
+                provider_id="gemini-vision-main",
                 api_base="https://api.starbridge.zone",
                 api_key="sk-gem-backup-2222",
                 model="gemini-3.8-flash",
@@ -229,7 +229,7 @@ async def test_primary_deepseek_fails_falls_back_to_gemini_rich_and_text_normali
     cfg = HearVoiceConfig.from_mapping(
         {
             "provider_id": "deepseek/deepseek-flash",
-            "fallback_provider_id": "AlmoonsGemini-1",
+            "fallback_provider_id": "gemini-vision-main",
             "output_mode": "rich",
             "retry_times": 0,
         }
@@ -363,8 +363,8 @@ async def test_merged_provider_source_and_disable_fallback_and_fallback_only():
                 api_key="sk-ds-merged-1111",
                 model="deepseek-flash",
             ),
-            "AlmoonsGemini-1": FakeChatProvider(
-                provider_id="AlmoonsGemini-1",
+            "gemini-vision-main": FakeChatProvider(
+                provider_id="gemini-vision-main",
                 api_base="https://api.starbridge.zone",
                 api_key="sk-gem-1111",
                 model="gemini-3.8-flash",
@@ -392,7 +392,7 @@ async def test_merged_provider_source_and_disable_fallback_and_fallback_only():
     # 2) enable_fallback=False ignores configured fallback slot
     cfg_no_fb = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "enable_fallback": False,
             "fallback_provider_id": "deepseek/deepseek-flash",
         }
@@ -432,8 +432,8 @@ async def test_merged_provider_source_and_disable_fallback_and_fallback_only():
 async def test_gemini_400_unsupported_format_transcodes_wav_and_retries_once_successfully(caplog):
     ctx = FakeContext(
         {
-            "AlmoonsGemini-1": FakeChatProvider(
-                provider_id="AlmoonsGemini-1",
+            "gemini-vision-main": FakeChatProvider(
+                provider_id="gemini-vision-main",
                 api_base="https://api.starbridge.zone",
                 api_key="sk-gem-retry-1111",
                 model="gemini-3.8-flash",
@@ -450,7 +450,7 @@ async def test_gemini_400_unsupported_format_transcodes_wav_and_retries_once_suc
     )
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "fallback_provider_id": "deepseek/deepseek-flash",
             "output_mode": "simple",
             "retry_times": 0,
@@ -529,8 +529,8 @@ async def test_gemini_400_unsupported_format_transcodes_wav_and_retries_once_suc
 async def test_gemini_400_wav_retry_still_fails_then_falls_back_to_deepseek_and_skips_when_already_wav(caplog):
     ctx = FakeContext(
         {
-            "AlmoonsGemini-1": FakeChatProvider(
-                provider_id="AlmoonsGemini-1",
+            "gemini-vision-main": FakeChatProvider(
+                provider_id="gemini-vision-main",
                 api_base="https://api.starbridge.zone",
                 api_key="sk-gem-fb-1111",
                 model="gemini-3.8-flash",
@@ -547,7 +547,7 @@ async def test_gemini_400_wav_retry_still_fails_then_falls_back_to_deepseek_and_
     )
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "fallback_provider_id": "deepseek/deepseek-flash",
             "output_mode": "simple",
             "retry_times": 0,

@@ -7,7 +7,7 @@ pure JSON-compatible dicts and duck-typed ``extension_api`` calls only:
 - ZERO imports of ``astrbot_plugin_private_companion`` internals.
 - 100% silent no-op when ``astrbot_plugin_private_companion`` is absent or older.
 - Strict zero-secret / zero-raw-path sanitization for all status & probe outputs.
-- Atomic validation for ONLY the 9 safe runtime settings (preserving
+- Atomic validation for ONLY the 11 safe runtime settings (preserving
   ``thinking_effort="follow"`` default and never exposing keys, endpoints,
   proxies, SSRF/path guards, or whitelists).
 """
@@ -86,6 +86,7 @@ SAFE_SETTING_KEYS: frozenset[str] = frozenset(
         "enable_fallback",
         "enable_private",
         "enable_group_voice",
+        "handle_audio_files",
         "skip_self_quoted_voice",
         "enable_transcript_cache",
         "on_stt_fail",
@@ -99,6 +100,7 @@ _BOOL_SETTING_KEYS: frozenset[str] = frozenset(
         "enable_fallback",
         "enable_private",
         "enable_group_voice",
+        "handle_audio_files",
         "skip_self_quoted_voice",
         "enable_transcript_cache",
     }
@@ -225,7 +227,7 @@ def _sanitize_identifier(raw: str, *, secrets: tuple[str, ...] = (), max_len: in
 
 
 def build_settings_schema() -> list[dict[str, Any]]:
-    """Return the strict 9-item safe runtime settings schema for CEP v2."""
+    """Return the strict 11-item safe runtime settings schema for CEP v2."""
     return [
         {
             "key": "enable_voice",
@@ -285,6 +287,13 @@ def build_settings_schema() -> list[dict[str, Any]]:
             "type": "bool",
             "label": "群聊语音",
             "description": "开启后自动转写群聊中的语音消息（仍受白名单约束）",
+            "default": True,
+        },
+        {
+            "key": "handle_audio_files",
+            "type": "bool",
+            "label": "识别音频文件",
+            "description": "开启后自动转写直发或引用消息中的常见音频文件附件（如 .mp3/.wav/.m4a 等）",
             "default": True,
         },
         {
@@ -734,7 +743,7 @@ class HearVoiceCepBridge:
                     logger.warning(f"[HearVoice] 注销 CEP v2 音频服务异常: {type(exc).__name__}")
 
     def get_safe_values(self) -> dict[str, Any]:
-        """Return ONLY the 9 allowlisted runtime settings values."""
+        """Return ONLY the 11 allowlisted runtime settings values."""
         cfg = self._plugin.cfg
         return {
             "enable_voice": bool(cfg.enable_voice),
@@ -744,6 +753,7 @@ class HearVoiceCepBridge:
             "enable_fallback": bool(cfg.enable_fallback),
             "enable_private": bool(cfg.enable_private),
             "enable_group_voice": bool(cfg.enable_group_voice),
+            "handle_audio_files": bool(cfg.handle_audio_files),
             "skip_self_quoted_voice": bool(cfg.skip_self_quoted_voice),
             "enable_transcript_cache": bool(cfg.enable_transcript_cache),
             "on_stt_fail": str(cfg.on_stt_fail),
@@ -933,7 +943,7 @@ class HearVoiceCepBridge:
         }
 
     async def update_settings(self, changes: dict[str, Any]) -> dict[str, Any]:
-        """Atomically validate, persist, and hot-reload ONLY the 9 safe runtime settings."""
+        """Atomically validate, persist, and hot-reload ONLY the 11 safe runtime settings."""
         if not isinstance(changes, dict):
             return {
                 "ok": False,

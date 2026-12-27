@@ -1,6 +1,6 @@
 # 我听得见语音 (`astrbot_plugin_hear_voice`)
 
-> 当前版本 **0.5.0** ｜ 适配 **AstrBot >= 4.24.1**（基于符号存在性论证：依赖 `TextPart.mark_as_temp()` 的 `_no_save` 机制；已在 AstrBot `4.30` 源码契约上完成离线验证） ｜ **MIT License**
+> 当前版本 **0.5.0** ｜ 适配 **AstrBot >= 4.24.1**（依赖 `TextPart.mark_as_temp()` 的临时消息块机制，已在 AstrBot `4.30` 上完成兼容验证） ｜ **MIT License**
 
 一个面向 AstrBot 的**非抢答、双阶段、多引擎主备**语音理解插件，原生支持 **Gemini 多模态**（原生 `generateContent` / OpenAI 兼容 `input_audio`）、**DeepSeek 官方 ASR**（`POST /v1/tools/asr`）与 **OpenAI Whisper** 自由主/备组合，内置 SHA-256 持久化转写缓存、大体积 WAV 自动压缩与默认静默放行失败策略（`on_stt_fail="pass"`），原生兼容「我会永远陪着你」（`astrbot_plugin_private_companion`）与「我会牢牢记住你」（`astrbot_plugin_memory_companion`），并可选通过 CEP v2 接入陪伴小屋第 7 Tab「语音理解」与语音模型卡。
 
@@ -39,7 +39,7 @@
   - **阶段 2（`on_llm_request`, `priority=300000`）**：严格停止原地修改历史 `req.contexts` 以完整保护多轮对话 KV-Cache，仅通过 `TextPart(...).mark_as_temp()`（`_no_save=True`）将 Gemini `rich` 模式 6 项声学分析写入 `req.extra_user_content_parts`；若最终命中 DeepSeek ASR / Whisper 等纯转写引擎，绝不编造 6 项声学模板，也不注入空临时块；跨防抖合并保留声学线索，并在 `priority=240000` 清理多语音重复临时块，同时清理冗余 `req.audio_urls` 与 `[Audio Attachment: ...]` 占位。
 - **可选 CEP v2 陪伴小屋第 7 Tab「语音理解」& 语音模型卡（`hear_voice/cep_bridge.py`）**：
   - 零侵入鸭子类型接入「我会永远陪着你」（`astrbot_plugin_private_companion`）的 `understanding.voice`（第 7 Tab「语音理解」）与 `models.voice`（语音模型卡）槽位，并暴露 `audio.transcribe` 通用语音转写服务；
-  - 提供主/备通道与缓存实时状态体检、9 项安全配置热更新与「清空转写缓存 / 本地通道检查（零计费）」2 项运维动作，全链路零密钥与零本机路径泄露；未安装陪伴插件时自动静默降级，零额外依赖。
+  - 提供主/备通道与缓存实时状态体检、11 项安全配置热更新与「清空转写缓存 / 本地通道检查（零计费）」2 项运维动作，全链路零密钥与零本机路径泄露；未安装陪伴插件时自动静默降级，零额外依赖。
 - **默认静默放行失败策略与严格安全合规**：
   - 默认 `on_stt_fail="pass"`：即使主备全挂，也仅在后台日志输出脱敏 `logger.warning("[HearVoice] ...")`，**绝不向 QQ 群或私聊发送报错刷屏**；保留 `notify_pass` / `block` / `notify` 为可选模式；
   - 禁用/校验重定向、DNS 解析校验 + `StaticResolver` 防重绑定、拦截私网/回环/IPv4-mapped IPv6、本地路径 `realpath` + `commonpath` 白名单、全链路密钥脱敏；
@@ -83,7 +83,7 @@ astrbot_plugin_hear_voice/
 1. **保持 AstrBot 全局原生 STT 关闭**：
    请在 AstrBot 设置中保持 `provider_stt_settings.enable = false`，以免核心 `PreProcessStage` 提前用 `Plain` 覆盖 `Record` 组件。
 2. **Gemini 主用 + DeepSeek 官方 ASR 备用（推荐组合）**：
-   - `provider_engine`: `auto`，`provider_id`: 选择已配置的 Gemini 提供商（如 `AlmoonsGemini-1/...`）；
+   - `provider_engine`: `auto`，`provider_id`: 选择已配置的 Gemini 提供商（如 `gemini-vision-main`）；
    - `thinking_effort`: `follow`（默认跟随所选模型提供商设置，绝不强行降级）；
    - `enable_fallback`: `true`，`fallback_engine`: `auto`，`fallback_provider_id`: 选择 DeepSeek 提供商（如 `deepseek/deepseek-flash`）；
    - `on_stt_fail`: `pass`（默认，故障仅记后台脱敏日志，不打扰群聊）。

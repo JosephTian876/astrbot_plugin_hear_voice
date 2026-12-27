@@ -1678,6 +1678,7 @@ async def _call_onebot_file_fallback(
     if call_action is None:
         return None, ""
 
+    prior_urls = set(meta.url_refs)
     if not meta.file_id and voice.source_kind == "quoted" and voice.reply_message_id:
         await _enrich_quoted_file_meta_via_get_msg(call_action, voice, meta)
 
@@ -1688,6 +1689,20 @@ async def _call_onebot_file_fallback(
             f"name={meta.filename or 'unknown'})，下载前已拒收"
         )
         return None, ""
+
+    # If get_msg already refreshed a brand-new URL (e.g. modern OneBot servers that refresh
+    # file URLs inside get_msg), download it directly before issuing an extra get_*_file_url RPC.
+    fresh_urls = [u for u in meta.url_refs if u not in prior_urls]
+    for fresh_url in fresh_urls:
+        host = urlparse(fresh_url).hostname or ""
+        if is_loopback_host(host):
+            data_bytes, suffix = await download_trusted_loopback_url(fresh_url, cfg)
+        else:
+            data_bytes, suffix = await download_remote_audio_bytes(
+                fresh_url, cfg, trusted_platform_url=True
+            )
+        if data_bytes:
+            return data_bytes, suffix or meta.suffix
 
     group_id = _extract_event_group_id(event)
     user_id = _extract_event_user_id(event, voice)

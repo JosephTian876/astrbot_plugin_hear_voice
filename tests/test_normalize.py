@@ -26,8 +26,8 @@ def test_normalize_model_name_strips_when_enabled():
 
 
 def test_build_stt_instruction_modes():
-    rich_prompt = build_stt_instruction("rich", user_text="冬马")
-    for label in ("原话转写", "语气/情绪", "说话人/音色", "语速/停顿", "环境音", "大意总结", "冬马"):
+    rich_prompt = build_stt_instruction("rich", user_text="小助手")
+    for label in ("原话转写", "语气/情绪", "说话人/音色", "语速/停顿", "环境音", "大意总结", "小助手"):
         assert label in rich_prompt
 
     simple_prompt = build_stt_instruction("simple")

@@ -171,7 +171,7 @@ _TEST_PLUGIN_BASE_CFG: dict[str, Any] = {
 
 def _make_providers() -> dict[str, Any]:
     gemini = FakeChatProvider(
-        provider_id="AlmoonsGemini-1",
+        provider_id="gemini-vision-main",
         provider_type="googlegenai_chat_completion",
         api_base="https://generativelanguage.googleapis.com",
         api_key=_SYNTH_PRIMARY_KEY,
@@ -185,7 +185,7 @@ def _make_providers() -> dict[str, Any]:
         model="deepseek-chat",
     )
     return {
-        "AlmoonsGemini-1": gemini,
+        "gemini-vision-main": gemini,
         "deepseek/deepseek-flash": deepseek,
     }
 
@@ -310,7 +310,7 @@ async def test_standalone_and_older_companion_are_silent_noops():
     ctx_absent = CepContext(_make_providers(), stars=[])
     plugin_a = plugin_main.HearVoicePlugin(
         ctx_absent,
-        {"provider_id": "AlmoonsGemini-1", **_TEST_PLUGIN_BASE_CFG},
+        {"provider_id": "gemini-vision-main", **_TEST_PLUGIN_BASE_CFG},
     )
     await plugin_a.initialize()
     assert plugin_a.cep_bridge.is_bound is False
@@ -321,7 +321,7 @@ async def test_standalone_and_older_companion_are_silent_noops():
     ctx_old = CepContext(_make_providers(), stars=[_make_companion_star(old_api, activated=True)])
     plugin_b = plugin_main.HearVoicePlugin(
         ctx_old,
-        {"provider_id": "AlmoonsGemini-1", **_TEST_PLUGIN_BASE_CFG},
+        {"provider_id": "gemini-vision-main", **_TEST_PLUGIN_BASE_CFG},
     )
     await plugin_b.initialize()
     assert plugin_b.cep_bridge.is_bound is False
@@ -337,7 +337,7 @@ async def test_standalone_and_older_companion_are_silent_noops():
     )
     plugin_c = plugin_main.HearVoicePlugin(
         ctx_stopped,
-        {"provider_id": "AlmoonsGemini-1", **_TEST_PLUGIN_BASE_CFG},
+        {"provider_id": "gemini-vision-main", **_TEST_PLUGIN_BASE_CFG},
     )
     await plugin_c.initialize()
     assert plugin_c.cep_bridge.is_bound is False
@@ -351,7 +351,7 @@ async def test_standalone_and_older_companion_are_silent_noops():
     )
     plugin_d = plugin_main.HearVoicePlugin(
         ctx_inactive,
-        {"provider_id": "AlmoonsGemini-1", **_TEST_PLUGIN_BASE_CFG},
+        {"provider_id": "gemini-vision-main", **_TEST_PLUGIN_BASE_CFG},
     )
     await plugin_d.initialize()
     assert plugin_d.cep_bridge.is_bound is False
@@ -367,7 +367,7 @@ async def test_initialize_probe_load_order_hot_reload_and_terminate_cleanup():
     plugin_pre = plugin_main.HearVoicePlugin(
         ctx_pre,
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "fallback_provider_id": "deepseek/deepseek-flash",
             **_TEST_PLUGIN_BASE_CFG,
         },
@@ -409,7 +409,7 @@ async def test_initialize_probe_load_order_hot_reload_and_terminate_cleanup():
     ctx_late = CepContext(_make_providers(), stars=[])
     plugin_late = plugin_main.HearVoicePlugin(
         ctx_late,
-        {"provider_id": "AlmoonsGemini-1", **_TEST_PLUGIN_BASE_CFG},
+        {"provider_id": "gemini-vision-main", **_TEST_PLUGIN_BASE_CFG},
     )
     await plugin_late.initialize()
     assert plugin_late.cep_bridge.is_bound is False
@@ -492,7 +492,7 @@ async def test_get_status_kpis_badges_and_zero_secret_sanitization(tmp_path):
     assert "白名单: 群1/人1" in badge_labels
     assert "双通道热备" in badge_labels
 
-    # Exact 9 safe setting values + thinking_effort="follow" redline
+    # Exact 11 safe setting values + thinking_effort="follow" redline
     assert set(status["values"].keys()) == SAFE_SETTING_KEYS
     assert status["values"]["thinking_effort"] == "follow"
     assert status["values"]["output_mode"] == "rich"
@@ -535,13 +535,14 @@ async def test_get_status_kpis_badges_and_zero_secret_sanitization(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_settings_schema_strict_9_safe_keys_and_defaults():
+def test_settings_schema_strict_safe_keys_and_defaults():
     schema = build_settings_schema()
     keys = [item["key"] for item in schema]
-    assert len(keys) == 10
+    assert len(keys) == 11
     assert set(keys) == SAFE_SETTING_KEYS
 
     by_key = {item["key"]: item for item in schema}
+    assert by_key["handle_audio_files"]["default"] is True
     assert by_key["thinking_effort"]["default"] == "follow"
     assert [opt["value"] for opt in by_key["thinking_effort"]["options"]] == [
         "follow",
@@ -586,7 +587,7 @@ def test_settings_schema_strict_9_safe_keys_and_defaults():
 async def test_update_settings_hot_reloads_runtime_persists_and_blocks_forbidden_keys():
     raw_cfg = FakeAstrBotConfig(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "fallback_provider_id": "deepseek/deepseek-flash",
             **_TEST_PLUGIN_BASE_CFG,
         }
@@ -632,6 +633,7 @@ async def test_update_settings_hot_reloads_runtime_persists_and_blocks_forbidden
             "enable_fallback": False,
             "enable_private": False,
             "enable_group_voice": False,
+            "handle_audio_files": False,
             "skip_self_quoted_voice": False,
             "enable_transcript_cache": False,
             "on_stt_fail": "notify_pass",
@@ -643,6 +645,8 @@ async def test_update_settings_hot_reloads_runtime_persists_and_blocks_forbidden
 
     # Verify live runtime propagation across plugin, pipeline, engine, clients, and cache
     assert plugin.cfg.output_mode == "simple"
+    assert plugin.cfg.handle_audio_files is False
+    assert plugin.pipeline.cfg.handle_audio_files is False
     assert plugin.cfg.thinking_effort == "minimal"
     assert plugin.pipeline.cfg.thinking_effort == "minimal"
     assert plugin.engine.cfg.thinking_effort == "minimal"
@@ -682,7 +686,7 @@ async def test_actions_clear_cache_and_probe_endpoints_no_billing_and_no_secrets
     plugin = plugin_main.HearVoicePlugin(
         ctx,
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "fallback_provider_id": "deepseek/deepseek-flash",
             "cache_db_path": str(tmp_path / "act_cache.sqlite3"),
             **_TEST_PLUGIN_BASE_CFG,
@@ -747,7 +751,7 @@ async def test_audio_transcribe_service_rich_cache_failover_file_and_guards(tmp_
         ctx,
         FakeAstrBotConfig(
             {
-                "provider_id": "AlmoonsGemini-1",
+                "provider_id": "gemini-vision-main",
                 "fallback_provider_id": "deepseek/deepseek-flash",
                 "cache_db_path": str(tmp_path / "svc_cache.sqlite3"),
                 "local_audio_allowed_dirs": [str(tmp_path)],

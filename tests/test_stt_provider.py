@@ -65,7 +65,7 @@ async def test_mount_unmount_and_get_text_delegates_through_primary_fallback_eng
 
     ctx = FakeContext(
         {
-            "AlmoonsGemini-1": FakeChatProvider(),
+            "gemini-vision-main": FakeChatProvider(),
             "deepseek/deepseek-flash": FakeChatProvider(
                 provider_id="deepseek/deepseek-flash",
                 provider_type="openai_chat_completion",
@@ -78,7 +78,7 @@ async def test_mount_unmount_and_get_text_delegates_through_primary_fallback_eng
     )
     cfg = HearVoiceConfig.from_mapping(
         {
-            "provider_id": "AlmoonsGemini-1",
+            "provider_id": "gemini-vision-main",
             "fallback_provider_id": "deepseek/deepseek-flash",
             "register_stt_provider": True,
             "stt_provider_id": "hear_voice_stt_test",

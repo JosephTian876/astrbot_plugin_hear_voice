@@ -137,7 +137,7 @@ class FakePlainResult:
 @dataclass
 class FakeSender:
     user_id: str = "10001"
-    nickname: str = "冬马"
+    nickname: str = "测试昵称"
 
 
 @dataclass
@@ -252,7 +252,7 @@ class FakeChatProvider:
     def __init__(
         self,
         *,
-        provider_id: str = "AlmoonsGemini-1",
+        provider_id: str = "gemini-vision-main",
         provider_type: str = "googlegenai_chat_completion",
         api_base: str = "https://api.starbridge.zone",
         api_key: str = "test-secret-key-1234",

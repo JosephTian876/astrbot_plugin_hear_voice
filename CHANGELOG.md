@@ -3,19 +3,19 @@
 ## 0.5.0
 
 ### 新增：直发与引用音频文件（`File`）转写
-- **配置开关 `handle_audio_files`（识别音频文件，默认 `true`）**：向后兼容开启直发与 `Reply` 引用消息中的音频文件附件识别，覆盖 `.mp3` / `.wav` / `.m4a` / `.flac` / `.ogg` / `.opus` / `.aac` / `.amr` / `.silk` / `.slk` / `.wma`（并补充 `.wma` 本地白名单与转码支持），严格排除 `.html` / `.zip` / `.mp4` / `.bin` 及非纯音频 `.webm`。
+- **配置开关 `handle_audio_files`（识别音频文件，默认 `true`）**：向后兼容开启直发与 `Reply` 引用消息中的音频文件附件识别（并同步暴露于 CEP v2 快捷面板，共 11 项安全热更新配置），覆盖 `.mp3` / `.wav` / `.m4a` / `.flac` / `.ogg` / `.opus` / `.aac` / `.amr` / `.silk` / `.slk` / `.wma`（并补充 `.wma` 本地白名单与转码支持），严格排除 `.html` / `.zip` / `.mp4` / `.bin` 及非纯音频 `.webm`。
 - **异步安全引用提取与下载前体积门控**：对 `File` 组件仅检查 `file_` / `url` / `name` 与元数据，绝不在事件循环内触发 AstrBot 同步 `File.file` 属性；存在 `file_size` 时在下载前即按 `max_audio_mb` 拦截超限文件，并在非 OneBot 平台安全支持 `await comp.get_file()` 回退。
 - **受信任平台文件直链与 OneBot 文件 URL 刷新**：支持在保持全局 `allow_remote_audio_url=false` 的前提下安全下载平台 `File.url` 与 OneBot 刷新返回的文件直链（全程保留私网/回环 SSRF 拦截、DNS 固定解析、重定向校验与流式字节上限）；当 `File.url` 缺失或返回 HTTP `401`/`403`/`404`/`410` 时，自动按群聊/私聊优先调用 OneBot `get_group_file_url` / `get_private_file_url`（必要时经 `get_msg` 补全引用消息 `file_id`），优先于 `get_file` 兜底。
 - **阶段 1 区分前缀与阶段 2 精准占位清理**：音频文件转写结果以 `[音频文件 <name>]: ...` / `[引用音频文件 <name>]: ...` 写入消息链并在 `astrbot_stt_transcripts` 导出 `component_kind` 与 `filename`；阶段 2 `_clean_req_audio_attachments()` 精准移除已转写音频文件对应的 `[File Attachment(?: in quoted message)?: name <name>, path ...]`（含 `Audio File Attachment` / `unavailable` 变体）及对应 `req.audio_urls` 条目，同时保留同轮非音频文档附件。
 
 ## 0.4.0
 
-### 陪伴生态协同增强（Tier B）
+### 陪伴生态协同增强
 - **可选语音前缀极简情绪微标（`inline_emotion_tag`）**：新增可选配置项（默认 `false`，并同步暴露于 CEP v2 快捷面板），开启后在 Gemini `rich` 模式下为 `[语音消息]:` / `[引用语音消息]:` 前缀嵌入 4–12 字极简语气微标（如 `[语音消息（哽咽/轻声）]: 没事`），使 `private_companion` 群聊潜水缓冲与 `memory_companion` 在 30 秒临时块过期后仍可保留说话人情绪线索；同时始终在 `astrbot_stt_transcripts` 与 CEP `audio.transcribe` 返回中导出结构化 `emotion_tag` 字段，纯转写引擎或无人声绝不编造微标。
 - **手机端与 WebChat 录音格式扩容**：本地安全路径白名单 `_ALLOWED_LOCAL_EXTS`、魔数探测与 FFmpeg 转码链新增 `.webm` 与 `.3gp`（含 `audio/3gpp` / `audio/3gpp2` / `video/webm` MIME 映射）。
 - **放宽 CEP `audio.transcribe` 超时预算（`cep_transcribe_timeout_sec`）**：注册超时由固定 `20s` 提升为可配置默认 `45s`（范围 `10–180s`），确保移动端长语音及主失败切回退通道完整走完。
 
-### 插件市场合规与独立化加固（Tier A）
+### 插件市场合规与独立化加固
 - **全仓零 `import logging`（含 `tests/` 与 `tests/stubs/`）**：清除全部 6 个测试/桩文件中的标准库 `logging` 导入，改用纯 Python 轻量内存日志捕获器，并将 AST 合规门禁扩展至全仓所有 `.py` 文件。
 - **独立化薄日志垫片（`hear_voice/_log.py`）**：核心包统一经 `_log.py` 路由至 `astrbot.api.logger`（脱离 AstrBot 时平滑回落无依赖 `NullLogger`）。
 - **规范化持久化目录**：`transcript_cache.py` 切换为官方 `StarTools.get_data_dir("astrbot_plugin_hear_voice")`（独立运行回落 `HEAR_VOICE_DATA_DIR` 或内存模式），不再手拼 `plugin_data`。
@@ -62,7 +62,7 @@
   - 支持自动识别 16-bit PCM WAV（`8k/16k/22.05k/24k/32k/44.1k/48k` Hz，含 `pysilk` 解码直出 WAV）与 Ogg Opus 直传；其他格式自动异步调用 `ffmpeg` 转码为 `16kHz` 单声道 `pcm_s16le` WAV，若 WAV 体积超出 `8 MiB` 自动回退 `libopus` Ogg，并严格校验 `<= 120s` 与 `<= 8 MiB` 硬限制。
 - 新增 **主/备双槽多引擎自由组合与故障自动切换引擎**（`hear_voice/engine.py`）：
   - 统一抽象 `SttEndpointSpec`、`resolve_engine_kind` 与共享 HTTP 重试/脱敏传输层 `SttHttpTransport`，同时支持 `gemini`、`deepseek_asr` 与 `openai_whisper` 三种引擎。
-  - 主通道与回退通道均支持通过 `_special: select_provider` 复用任意 AstrBot Provider（如 `AlmoonsGemini-1/...` 或 `deepseek/deepseek-flash`）或填写独立接口配置；主识别失败（不可重试 `4xx`、重试耗尽 `429`/`5xx`/超时或 HTTP 200 错误载荷）时记录脱敏告警并立即切换回退通道。
+  - 主通道与回退通道均支持通过 `_special: select_provider` 复用任意 AstrBot Provider（如 `gemini-vision-main` 或 `deepseek/deepseek-flash`）或填写独立接口配置；主识别失败（不可重试 `4xx`、重试耗尽 `429`/`5xx`/超时或 HTTP 200 错误载荷）时记录脱敏告警并立即切换回退通道。
   - 当最终由 `deepseek_asr` / `openai_whisper` 等纯转写引擎成功产出时，即使 `output_mode="rich"` 也仅输出纯净 `[语音消息]: <原话>`，绝不编造 6 项声学模板，也不注入空的临时分析 `TextPart`。
 - 调整默认失败策略 **`on_stt_fail="pass"`**：主备均失败时仅记录脱敏警告日志并静默放行下游插件，不向 QQ 群/私聊发送报错提示；保留 `notify_pass` / `block` / `notify` 为显式可选模式。
 - 导出双前缀事件 `extra` 契约：同时写入 `_hear_voice_*`（含 `_hear_voice_engine_used`、`_hear_voice_fallback_used`）与兼容别名 `_gemini_stt_*` 及 `astrbot_stt_transcripts`，无缝兼容 `astrbot_plugin_private_companion` 与 `astrbot_plugin_memory_companion`。

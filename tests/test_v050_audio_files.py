@@ -526,6 +526,67 @@ async def test_quoted_403_recovers_file_id_via_get_msg_and_private_and_legacy_ge
 
 
 @pytest.mark.asyncio
+async def test_get_msg_fresh_refreshed_url_is_used_before_extra_get_group_file_url_rpc():
+    """When OneBot get_msg already returns a fresh URL, download it directly without a 2nd RPC."""
+    cfg = HearVoiceConfig.from_mapping({"allow_remote_audio_url": False, "voice_file_wait_sec": 0})
+    mp3_payload = make_mp3_bytes()
+    expired_url = "https://cdn.example.com/ftn_handler/STALE_QUOTED_URL/"
+    refreshed_by_get_msg_url = "https://cdn.example.com/ftn_handler/FRESH_FROM_GET_MSG/"
+    actions_called: list[str] = []
+
+    async def _call_action(action: str, **params):
+        actions_called.append(action)
+        if action == "get_msg":
+            return {
+                "data": {
+                    "message": [
+                        {
+                            "type": "file",
+                            "data": {
+                                "name": "refreshed.mp3",
+                                "file_id": "/fid-refreshed",
+                                "busid": 102,
+                                "file_size": len(mp3_payload),
+                                "url": refreshed_by_get_msg_url,
+                            },
+                        }
+                    ]
+                }
+            }
+        raise AssertionError(f"Should not call extra RPC {action} when get_msg already returned a fresh URL")
+
+    bot = types.SimpleNamespace(api=types.SimpleNamespace(call_action=_call_action))
+    f_quoted = File(name="refreshed.mp3", url=expired_url)
+    ev = FakeEvent(
+        messages=[Reply(id="-100009", sender_id="20003", chain=[f_quoted])],
+        group_id="800001",
+        bot=bot,
+    )
+    requested_urls: list[str] = []
+
+    def _responder(u: str) -> _FakeResp:
+        if u == expired_url:
+            return _FakeResp(403, b"Expired")
+        if u == refreshed_by_get_msg_url:
+            return _FakeResp(200, mp3_payload)
+        return _FakeResp(404, b"")
+
+    with patch(
+        "hear_voice.audio_resolver.resolve_host_ips",
+        AsyncMock(return_value=["93.184.216.34"]),
+    ), patch(
+        "hear_voice.audio_resolver.aiohttp.ClientSession",
+        lambda *a, **kw: _RoutingSession(_responder, requested_urls),
+    ):
+        resolved = await resolve_voice_audio(ev, extract_voice_sources(ev)[0], cfg)
+
+    assert resolved is not None
+    assert resolved.mime_type == "audio/mpeg"
+    assert actions_called == ["get_msg"]
+    assert requested_urls == [expired_url, refreshed_by_get_msg_url]
+
+
+@pytest.mark.asyncio
 async def test_async_comp_get_file_fallback_and_wma_format_support(tmp_path: Path):
     mp3_path = tmp_path / "platform_voice.mp3"
     mp3_path.write_bytes(make_mp3_bytes())
