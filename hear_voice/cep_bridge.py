@@ -16,9 +16,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import inspect
 import json
+import os
 import re
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -44,9 +47,11 @@ if TYPE_CHECKING:  # pragma: no cover
     from main import HearVoicePlugin
 
 __all__ = [
+    "ASTRBOT_DEFAULT_CONFIG_ROUTE",
     "CAPABILITY_PANEL_PROTOCOL",
     "CAPABILITY_STATUS_SCHEMA",
     "COMPANION_PLUGIN_ID",
+    "CONFIG_ROUTE",
     "HearVoiceCepBridge",
     "PANEL_ID",
     "PLUGIN_ID",
@@ -58,6 +63,7 @@ __all__ = [
     "build_actions",
     "build_settings_schema",
     "find_companion_extension_api",
+    "resolve_config_route",
 ]
 
 COMPANION_PLUGIN_ID = "astrbot_plugin_private_companion"
@@ -68,7 +74,8 @@ SERVICE_PROVIDER_ID = "astrbot_plugin_hear_voice"
 CAPABILITY_PANEL_PROTOCOL = "companion.capability-panel.v1"
 CAPABILITY_STATUS_SCHEMA = "companion.capability-status.v1"
 SERVICE_PROVIDER_PROTOCOL = "companion.service-provider.v1"
-CONFIG_ROUTE = "/#/extension/plugins"
+ASTRBOT_DEFAULT_CONFIG_ROUTE = "/#/extension/plugins"
+CONFIG_ROUTE = ASTRBOT_DEFAULT_CONFIG_ROUTE
 
 SAFE_SETTING_KEYS: frozenset[str] = frozenset(
     {
@@ -513,11 +520,80 @@ def _sanitize_probe_slot(
     }
 
 
+def _has_astrbot_runtime() -> bool:
+    """Return True when the ``astrbot`` runtime package is installed or loaded."""
+    if "astrbot" in sys.modules:
+        return sys.modules["astrbot"] is not None
+    try:
+        return importlib.util.find_spec("astrbot") is not None
+    except (ImportError, ValueError, AttributeError):
+        return False
+
+
+def resolve_config_route(
+    extension_api: Any | None = None,
+    *,
+    fallback_astrbot_route: str = CONFIG_ROUTE,
+) -> str:
+    """Resolve the plugin config route for AstrBot or standalone Companion hosts.
+
+    Order of precedence:
+    1. Host-supplied route via ``extension_api`` attributes (``plugin_config_route`` /
+       ``config_route``) or ``capabilities()`` (``plugin_config_route`` / ``config_route`` /
+       ``extensions_config_route`` / ``routes.plugin_config`` / ``routes.plugins`` /
+       ``routes.config_route``).
+    2. Explicit standalone host declaration in ``capabilities()``
+       (``host`` / ``host_kind`` / ``runtime_host`` in ``{"standalone", "companion_standalone"}``) -> ``""``.
+    3. ``HEAR_VOICE_CONFIG_ROUTE`` environment variable when explicitly set.
+    4. AstrBot default (``"/#/extension/plugins"``) when ``astrbot`` is available, else ``""``.
+    """
+    if extension_api is not None:
+        for attr in ("plugin_config_route", "config_route"):
+            val = getattr(extension_api, attr, None)
+            if isinstance(val, str):
+                return val.strip()
+
+        caps_fn = getattr(extension_api, "capabilities", None)
+        if callable(caps_fn):
+            try:
+                caps = caps_fn()
+            except Exception:
+                caps = None
+            if isinstance(caps, dict):
+                for key in ("plugin_config_route", "config_route", "extensions_config_route"):
+                    val = caps.get(key)
+                    if isinstance(val, str):
+                        return val.strip()
+                routes = caps.get("routes")
+                if isinstance(routes, dict):
+                    for key in ("plugin_config", "plugins", "config_route"):
+                        val = routes.get(key)
+                        if isinstance(val, str):
+                            return val.strip()
+                for host_key in ("host", "host_kind", "runtime_host"):
+                    host_val = str(caps.get(host_key) or "").strip().lower()
+                    if host_val in ("standalone", "companion_standalone"):
+                        return ""
+
+    if "HEAR_VOICE_CONFIG_ROUTE" in os.environ:
+        return str(os.environ.get("HEAR_VOICE_CONFIG_ROUTE") or "").strip()
+
+    if _has_astrbot_runtime():
+        return str(fallback_astrbot_route or "").strip()
+    return ""
+
+
 class HearVoiceCepBridge:
     """Self-contained CEP v2 bridge for HearVoicePlugin (panel + audio.transcribe service)."""
 
-    def __init__(self, plugin: HearVoicePlugin) -> None:
+    def __init__(
+        self,
+        plugin: HearVoicePlugin,
+        *,
+        config_route: str | None = None,
+    ) -> None:
         self._plugin = plugin
+        self._config_route = config_route.strip() if isinstance(config_route, str) else None
         self._api: Any | None = None
         self._panel_token: Any | None = None
         self._service_token: Any | None = None
@@ -564,6 +640,11 @@ class HearVoiceCepBridge:
         bound_any = False
 
         if self._panel_token is None and _supports_panel_protocol(extension_api):
+            resolved_config_route = (
+                self._config_route
+                if self._config_route is not None
+                else resolve_config_route(extension_api)
+            )
             try:
                 self._panel_token = extension_api.register_capability_panel(
                     PANEL_ID,
@@ -582,7 +663,7 @@ class HearVoiceCepBridge:
                     actions=build_actions(),
                     run_action=self.run_action,
                     service_types=(SERVICE_TYPE_AUDIO_TRANSCRIBE,),
-                    config_route=CONFIG_ROUTE,
+                    config_route=resolved_config_route,
                 )
                 bound_any = True
             except Exception as exc:
@@ -1160,16 +1241,17 @@ class HearVoiceCepBridge:
 
         from_cache = status == "cache_hit" or result.status == "cache_hit"
         rich = result.rich_result
+        is_rich = bool(result.is_rich and rich is not None)
         return {
             "ok": True,
             "transcript": result.transcript,
-            "rich_text": result.raw_text if result.is_rich else "",
-            "emotion": rich.emotion if result.is_rich else "",
-            "emotion_tag": build_compact_emotion_tag(rich) if result.is_rich else "",
-            "speaker": rich.speaker if result.is_rich else "",
-            "speed": rich.speed if result.is_rich else "",
-            "ambient": rich.ambient if result.is_rich else "",
-            "summary": rich.summary if result.is_rich else "",
+            "rich_text": result.raw_text if is_rich else "",
+            "emotion": rich.emotion if is_rich else "",
+            "emotion_tag": build_compact_emotion_tag(rich) if is_rich else "",
+            "speaker": rich.speaker if is_rich else "",
+            "speed": rich.speed if is_rich else "",
+            "ambient": rich.ambient if is_rich else "",
+            "summary": rich.summary if is_rich else "",
             "engine": result.engine_used,
             "model": _sanitize_identifier(result.model_used, secrets=secrets, max_len=64),
             "fallback_used": bool(result.fallback_used),

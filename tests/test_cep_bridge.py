@@ -24,6 +24,7 @@ from hear_voice.cep_bridge import (
     SERVICE_TYPE_AUDIO_TRANSCRIBE,
     build_actions,
     build_settings_schema,
+    resolve_config_route,
 )
 from hear_voice.transcript_cache import CachedTranscription, TranscriptCache
 from tests.conftest import FakeChatProvider, FakeContext, make_wav_bytes
@@ -825,6 +826,7 @@ async def test_audio_transcribe_service_rich_cache_failover_file_and_guards(tmp_
     assert res1["transcript"] == "今天风好舒服啊"
     assert "情绪：轻松愉快" in res1["rich_text"]
     assert res1["emotion"] == "轻松愉快"
+    assert res1["emotion_tag"] == "轻松愉快"
     assert res1["speaker"] == "年轻女性"
     assert res1["speed"] == "适中自然"
     assert res1["ambient"] == "轻微风声"
@@ -844,6 +846,7 @@ async def test_audio_transcribe_service_rich_cache_failover_file_and_guards(tmp_
     assert set(res2.keys()) == expected_keys
     assert res2["ok"] is True
     assert res2["transcript"] == "今天风好舒服啊"
+    assert res2["emotion_tag"] == "轻松愉快"
     assert res2["from_cache"] is True
     assert res2["reason"] == "cache_hit"
     assert len(gemini_calls) == 1
@@ -857,6 +860,7 @@ async def test_audio_transcribe_service_rich_cache_failover_file_and_guards(tmp_
     assert res3["ok"] is True
     assert res3["rich_text"] == ""
     assert res3["emotion"] == ""
+    assert res3["emotion_tag"] == ""
     assert gemini_calls[-1]["thinking_effort"] == "low"
 
     # 4) Primary Gemini fails -> automatic failover to DeepSeek ASR
@@ -869,6 +873,7 @@ async def test_audio_transcribe_service_rich_cache_failover_file_and_guards(tmp_
     assert res_fb["ok"] is True
     assert res_fb["transcript"] == "回退引擎转写成功"
     assert res_fb["rich_text"] == ""
+    assert res_fb["emotion_tag"] == ""
     assert res_fb["engine"] == "deepseek_asr"
     assert res_fb["fallback_used"] is True
     assert res_fb["from_cache"] is False
@@ -917,3 +922,54 @@ async def test_audio_transcribe_service_rich_cache_failover_file_and_guards(tmp_
     await plugin.terminate()
     res_term = await plugin.cep_bridge._cep_transcribe_audio({"audio_bytes": wav})
     assert res_term["ok"] is False and res_term["reason"] == "plugin_terminated"
+
+
+@pytest.mark.asyncio
+async def test_config_route_supports_host_override_and_standalone_fallback(monkeypatch):
+    import sys
+
+    monkeypatch.delenv("HEAR_VOICE_CONFIG_ROUTE", raising=False)
+
+    # 1. AstrBot host default remains "/#/extension/plugins" for 100% backward compat.
+    api_astrbot = FakeCepV2Api()
+    assert resolve_config_route(api_astrbot) == "/#/extension/plugins"
+
+    # 2. Host-provided route via capabilities() overrides default cleanly.
+    class _HostRouteApi(FakeCepV2Api):
+        def capabilities(self):
+            caps = super().capabilities()
+            caps["plugin_config_route"] = "/settings/extensions"
+            return caps
+
+    api_host = _HostRouteApi()
+    ctx = CepContext(_make_providers(), stars=[])
+    plugin = plugin_main.HearVoicePlugin(ctx, FakeAstrBotConfig(_TEST_PLUGIN_BASE_CFG))
+    try:
+        assert plugin.cep_bridge.bind(api_host) is True
+        panel_reg = next(iter(api_host.panels.values()))
+        assert panel_reg["config_route"] == "/settings/extensions"
+    finally:
+        await plugin.terminate()
+
+    # 3. Host-provided nested routes.plugin_config and standalone host declaration both work.
+    class _StandaloneCapsApi(FakeCepV2Api):
+        def capabilities(self):
+            caps = super().capabilities()
+            caps["host_kind"] = "standalone"
+            return caps
+
+    assert resolve_config_route(_StandaloneCapsApi()) == ""
+
+    class _NestedRouteApi(FakeCepV2Api):
+        def capabilities(self):
+            caps = super().capabilities()
+            caps["routes"] = {"plugin_config": "/companion/plugins"}
+            return caps
+
+    assert resolve_config_route(_NestedRouteApi()) == "/companion/plugins"
+
+    # 4. Standalone runtime (astrbot absent) falls back to "" instead of AstrBot Dashboard URL.
+    monkeypatch.setitem(sys.modules, "astrbot", None)
+    assert resolve_config_route(FakeCepV2Api()) == ""
+    monkeypatch.setenv("HEAR_VOICE_CONFIG_ROUTE", "/custom/route")
+    assert resolve_config_route(FakeCepV2Api()) == "/custom/route"
