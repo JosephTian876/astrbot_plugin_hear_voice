@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import random
 from dataclasses import dataclass
@@ -70,6 +71,77 @@ __all__ = [
 def _is_retryable_status(status: int) -> bool:
     """Return True only for HTTP 429 rate limits and 5xx server failures."""
     return status == 429 or status >= 500
+
+
+def _is_deepseek_size_or_duration_error(err_detail: str) -> bool:
+    """Return True ONLY when DeepSeek ASR failed due to audio duration (>120s) or size (>8 MiB).
+
+    Strictly excludes HTTP 429 rate-limit, quota, and concurrency errors so transient
+    throttling is never amplified into an FFmpeg segmentation retry storm.
+    """
+    low = (err_detail or "").strip().lower()
+    if not low:
+        return False
+    if any(
+        deny in low
+        for deny in (
+            "429",
+            "rate limit",
+            "rate_limit",
+            "ratelimit",
+            "too many requests",
+            "quota",
+            "concurrency",
+            "insufficient",
+            "balance",
+        )
+    ):
+        return False
+    if low.startswith("audio_prepare:"):
+        return any(
+            tok in low
+            for tok in (
+                "duration",
+                "120s",
+                "bytes limit",
+                "8 mib",
+                "size ",
+                "too large",
+                "too long",
+            )
+        )
+    return any(
+        tok in low
+        for tok in (
+            "http_413",
+            "http 413",
+            "status 413",
+            "status_code=413",
+            "payload too large",
+            "entity too large",
+            "file too large",
+            "audio too large",
+            "audio too long",
+            "duration too long",
+            "exceeds max duration",
+            "exceeds maximum duration",
+            "exceeds maximum file size",
+            "bytes limit",
+            "120s limit",
+            "> 120s",
+            "8 mib",
+        )
+    )
+
+
+def _split_fn_accepts_meta_out() -> bool:
+    try:
+        params = inspect.signature(split_audio_for_target_limit).parameters
+    except (TypeError, ValueError):
+        return False
+    return "meta_out" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
 
 def normalize_openai_whisper_url(api_base: str | None) -> str:
@@ -178,6 +250,7 @@ class TranscriptionResult:
     fallback_used: bool
     is_rich: bool
     status: str = "ok"
+    is_partial: bool = False
 
 
 def _pick_first_key(provider_config: dict[str, Any], provider: Any | None) -> str:
@@ -883,6 +956,29 @@ class HearVoiceEngine:
         effective_mode = "simple" if endpoint.is_pure_stt else output_mode
         instruction = ""
         err_detail = ""
+        is_partial = False
+        used_segmentation = False
+
+        async def _invoke_split(
+            target_audio: ResolvedAudio,
+            *,
+            max_bytes: int,
+            output_format: Literal["mp3", "ogg"],
+            max_duration_sec: float | None = None,
+        ) -> tuple[list[ResolvedAudio], dict[str, Any]]:
+            split_meta: dict[str, Any] = {}
+            split_kwargs: dict[str, Any] = {
+                "ffmpeg_path": ffmpeg_path,
+                "max_bytes": max_bytes,
+                "output_format": output_format,
+                "timeout_sec": self.cfg.timeout_sec,
+            }
+            if max_duration_sec is not None:
+                split_kwargs["max_duration_sec"] = max_duration_sec
+            if _split_fn_accepts_meta_out():
+                split_kwargs["meta_out"] = split_meta
+            segs = await split_audio_for_target_limit(target_audio, **split_kwargs)
+            return segs, split_meta
 
         if endpoint.engine_kind == "deepseek_asr":
             raw_output, err_detail = await self._call_deepseek_client(
@@ -891,32 +987,43 @@ class HearVoiceEngine:
             if (
                 not raw_output
                 and ffmpeg_path
-                and any(tok in (err_detail or "").lower() for tok in ("duration", "120s", "limit", "8 mib", "size"))
+                and _is_deepseek_size_or_duration_error(err_detail)
             ):
-                segments = await split_audio_for_target_limit(
+                segments, split_meta = await _invoke_split(
                     audio,
-                    ffmpeg_path=ffmpeg_path,
                     max_bytes=DEEPSEEK_MAX_AUDIO_BYTES,
                     max_duration_sec=110.0,
                     output_format="ogg",
-                    timeout_sec=self.cfg.timeout_sec,
                 )
                 if segments:
+                    used_segmentation = True
                     logger.info(
                         f"[HearVoice] DeepSeek ASR 超出单段限制，已自动切分为 {len(segments)} 段识别"
                     )
                     seg_texts: list[str] = []
+                    failed_segments = 0
                     for seg in segments:
                         seg_out, seg_err = await self._call_deepseek_client(
                             seg, endpoint=endpoint, ffmpeg_path=ffmpeg_path
                         )
                         if seg_out:
                             seg_texts.append(seg_out.strip())
-                        elif seg_err:
-                            err_detail = seg_err
+                        else:
+                            failed_segments += 1
+                            if seg_err:
+                                err_detail = seg_err
+                    split_truncated = bool(split_meta.get("truncated"))
                     if seg_texts:
                         raw_output = "\n".join(seg_texts)
-                        err_detail = ""
+                        if failed_segments > 0 or split_truncated:
+                            is_partial = True
+                            logger.warning(
+                                f"[HearVoice] DeepSeek ASR 分段转写不完整 "
+                                f"(成功 {len(seg_texts)}/{len(segments)}, 失败 {failed_segments}, "
+                                f"truncated={split_truncated})，结果将不写入持久化缓存"
+                            )
+                        else:
+                            err_detail = ""
         elif endpoint.engine_kind == "openai_whisper":
             upload_audio = audio
             if upload_audio.size_bytes > WHISPER_MAX_UPLOAD_BYTES and ffmpeg_path:
@@ -927,27 +1034,38 @@ class HearVoiceEngine:
                     timeout_sec=self.cfg.timeout_sec,
                 )
             if upload_audio.size_bytes > WHISPER_MAX_UPLOAD_BYTES and ffmpeg_path:
-                segments = await split_audio_for_target_limit(
+                segments, split_meta = await _invoke_split(
                     upload_audio,
-                    ffmpeg_path=ffmpeg_path,
                     max_bytes=WHISPER_MAX_UPLOAD_BYTES,
                     output_format="mp3",
-                    timeout_sec=self.cfg.timeout_sec,
                 )
                 if segments:
+                    used_segmentation = True
                     logger.info(
                         f"[HearVoice] Whisper 音频压缩后仍超限，已自动切分为 {len(segments)} 段识别"
                     )
                     seg_texts = []
+                    failed_segments = 0
                     for seg in segments:
                         seg_out, seg_err = await self._call_whisper_client(seg, endpoint=endpoint)
                         if seg_out:
                             seg_texts.append(seg_out.strip())
-                        elif seg_err:
-                            err_detail = seg_err
+                        else:
+                            failed_segments += 1
+                            if seg_err:
+                                err_detail = seg_err
                     raw_output = "\n".join(seg_texts)
+                    split_truncated = bool(split_meta.get("truncated"))
                     if raw_output:
-                        err_detail = ""
+                        if failed_segments > 0 or split_truncated:
+                            is_partial = True
+                            logger.warning(
+                                f"[HearVoice] Whisper 分段转写不完整 "
+                                f"(成功 {len(seg_texts)}/{len(segments)}, 失败 {failed_segments}, "
+                                f"truncated={split_truncated})，结果将不写入持久化缓存"
+                            )
+                        else:
+                            err_detail = ""
                 else:
                     raw_output, err_detail = await self._call_whisper_client(
                         upload_audio, endpoint=endpoint
@@ -1002,14 +1120,13 @@ class HearVoiceEngine:
                 )
 
             if upload_audio.size_bytes > GEMINI_MAX_INLINE_BYTES and ffmpeg_path:
-                segments = await split_audio_for_target_limit(
+                segments, split_meta = await _invoke_split(
                     upload_audio,
-                    ffmpeg_path=ffmpeg_path,
                     max_bytes=GEMINI_MAX_INLINE_BYTES,
                     output_format="mp3",
-                    timeout_sec=self.cfg.timeout_sec,
                 )
                 if segments:
+                    used_segmentation = True
                     logger.info(
                         f"[HearVoice] 音频轻量压缩后仍超单次接口上限，已自动分段转码为 {len(segments)} 段送给模型"
                     )
@@ -1019,18 +1136,30 @@ class HearVoiceEngine:
                         user_text=user_text,
                     )
                     seg_texts = []
+                    failed_segments = 0
                     for seg in segments:
                         seg_out, seg_err = await self._call_gemini_client(
                             seg, instruction=seg_instruction, endpoint=endpoint
                         )
                         if seg_out:
                             seg_texts.append(seg_out.strip())
-                        elif seg_err:
-                            err_detail = seg_err
+                        else:
+                            failed_segments += 1
+                            if seg_err:
+                                err_detail = seg_err
                     raw_output = "\n".join(seg_texts)
+                    split_truncated = bool(split_meta.get("truncated"))
                     if raw_output:
                         effective_mode = "simple"
-                        err_detail = ""
+                        if failed_segments > 0 or split_truncated:
+                            is_partial = True
+                            logger.warning(
+                                f"[HearVoice] Gemini 分段转写不完整 "
+                                f"(成功 {len(seg_texts)}/{len(segments)}, 失败 {failed_segments}, "
+                                f"truncated={split_truncated})，结果将不写入持久化缓存"
+                            )
+                        else:
+                            err_detail = ""
                 else:
                     raw_output, err_detail = await self._call_gemini_client(
                         upload_audio, instruction=instruction, endpoint=endpoint
@@ -1039,7 +1168,7 @@ class HearVoiceEngine:
                 raw_output, err_detail = await self._call_gemini_client(
                     upload_audio, instruction=instruction, endpoint=endpoint
                 )
-            if not raw_output and ffmpeg_path:
+            if not raw_output and not used_segmentation and ffmpeg_path:
                 is_already_wav = (
                     (upload_audio.audio_format or "").strip().lower() == "wav"
                     or (upload_audio.mime_type or "").split(";", 1)[0].strip().lower()
@@ -1052,11 +1181,18 @@ class HearVoiceEngine:
                         "尝试转码为 16kHz 单声道 WAV 重试一次"
                     )
                     wav_audio = await transcode_audio_to_wav_resolved(
-                        upload_audio, ffmpeg_path=ffmpeg_path
+                        upload_audio,
+                        ffmpeg_path=ffmpeg_path,
+                        timeout_sec=self.cfg.timeout_sec,
                     )
-                    if wav_audio is not None:
+                    if wav_audio is not None and wav_audio.size_bytes <= GEMINI_MAX_INLINE_BYTES:
                         raw_output, err_detail = await self._call_gemini_client(
                             wav_audio, instruction=instruction, endpoint=endpoint
+                        )
+                    elif wav_audio is not None:
+                        logger.warning(
+                            f"[HearVoice] 16kHz WAV 重试产物 ({wav_audio.size_bytes} bytes) 超过内联上限 "
+                            f"({GEMINI_MAX_INLINE_BYTES} bytes)，跳过整包内联重试"
                         )
 
         raw_output = clean_transcript(
@@ -1144,14 +1280,18 @@ class HearVoiceEngine:
                 model_used=endpoint.model,
                 fallback_used=is_fallback,
                 is_rich=is_rich,
+                is_partial=is_partial,
             ),
-            "ok",
+            "partial" if is_partial else "ok",
         )
 
     async def _store_cache(
         self, cache_key: str, res: TranscriptionResult, *, requested_mode: str
     ) -> None:
         if not cache_key or not self.cache.enabled or not res.transcript:
+            return
+        # Never persist incomplete / truncated segmented transcripts into 24h cache!
+        if res.is_partial:
             return
         # Never cache a degraded pure-STT fallback result under a rich-mode key.
         if res.fallback_used and requested_mode == "rich" and not res.is_rich:
@@ -1249,17 +1389,20 @@ class HearVoiceEngine:
             is_fallback=False,
             text_norm_fallback_ep=fallback,
         )
-        if res is not None:
+        if res is not None and not res.is_partial:
             await self._store_cache(cache_key, res, requested_mode=mode)
             return res, "ok"
 
+        partial_primary: TranscriptionResult | None = res if (res is not None and res.is_partial) else None
+
         if fallback is not None:
             safe_err = sanitize_error_message(
-                status,
+                status if partial_primary is None else "partial_segments",
                 secrets=tuple(k for k in (primary.api_key, fallback.api_key) if k),
             )
             logger.warning(
-                f"[HearVoice] 主识别失败 ({self.safe_endpoint_summary(primary)}, reason={safe_err})，"
+                f"[HearVoice] 主识别{'不完整' if partial_primary is not None else '失败'} "
+                f"({self.safe_endpoint_summary(primary)}, reason={safe_err})，"
                 f"自动切换回退通道 ({self.safe_endpoint_summary(fallback)})"
             )
             fb_res, fb_status = await self._run_endpoint(
@@ -1271,9 +1414,16 @@ class HearVoiceEngine:
                 ffmpeg_path=ffmpeg_path,
                 is_fallback=True,
             )
-            if fb_res is not None:
+            if fb_res is not None and not fb_res.is_partial:
                 await self._store_cache(cache_key, fb_res, requested_mode=mode)
                 return fb_res, "ok"
+            if partial_primary is not None:
+                return partial_primary, "ok"
+            if fb_res is not None:
+                return fb_res, "ok"
             return None, fb_status
+
+        if partial_primary is not None:
+            return partial_primary, "ok"
 
         return None, status

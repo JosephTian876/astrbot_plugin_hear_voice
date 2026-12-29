@@ -977,3 +977,70 @@ async def test_config_route_supports_host_override_and_standalone_fallback(monke
     assert resolve_config_route(FakeCepV2Api()) == ""
     monkeypatch.setenv("HEAR_VOICE_CONFIG_ROUTE", "/custom/route")
     assert resolve_config_route(FakeCepV2Api()) == "/custom/route"
+
+
+@pytest.mark.asyncio
+async def test_r1_p0_cep_bridge_max_audio_mb_zero_status_label_and_webm_fallback():
+    """P0 #1: Default max_audio_mb=0 displays '音频不限(自动转码)' (not 0MB) and keeps .webm fallback alive."""
+    import base64
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from hear_voice.audio_resolver import ResolvedAudio
+    from tests.conftest import make_mp3_bytes
+
+    ctx = CepContext(_make_providers(), stars=[])
+    plugin = plugin_main.HearVoicePlugin(
+        ctx,
+        FakeAstrBotConfig({**_TEST_PLUGIN_BASE_CFG, "max_audio_mb": 0}),
+    )
+    try:
+        status_unlimited = await plugin.cep_bridge.get_status()
+        decode_metric = next(m for m in status_unlimited["metrics"] if m["label"] == "解码与并发")
+        assert "0MB" not in decode_metric["detail"]
+        assert "音频不限(自动转码)" in decode_metric["detail"]
+
+        # Explicit positive cap still displays N MB
+        plugin.cfg = replace(plugin.cfg, max_audio_mb=12)
+        status_limited = await plugin.cep_bridge.get_status()
+        decode_metric_lim = next(m for m in status_limited["metrics"] if m["label"] == "解码与并发")
+        assert "音频上限 12MB" in decode_metric_lim["detail"]
+
+        # Default max_audio_mb=0 MUST still enter .webm fallback branch when encode_audio_bytes returns None!
+        plugin.cfg = replace(plugin.cfg, max_audio_mb=0)
+        mp3_out = make_mp3_bytes()
+        transcode_calls: list[dict[str, Any]] = []
+
+        async def _fake_transcode(ffmpeg_path: str, raw: bytes, *, input_suffix: str = ".bin", timeout_sec=None):
+            transcode_calls.append(
+                {"ffmpeg_path": ffmpeg_path, "input_suffix": input_suffix, "timeout_sec": timeout_sec}
+            )
+            return mp3_out
+
+        # EBML header without ffmpeg in first encode_audio_bytes (simulate fallback path)
+        raw_webm = b"\x1a\x45\xdf\xa3" + b"\x00" * 128
+        with (
+            patch("hear_voice.cep_bridge.encode_audio_bytes", side_effect=[None, ResolvedAudio(
+                base64_data=base64.b64encode(mp3_out).decode("ascii"),
+                mime_type="audio/mpeg",
+                audio_format="mp3",
+                size_bytes=len(mp3_out),
+                raw_bytes=mp3_out,
+            )]),
+            patch("hear_voice.cep_bridge._transcode_bytes_with_ffmpeg", side_effect=_fake_transcode),
+        ):
+            resolved, err = await plugin.cep_bridge._resolve_service_audio(
+                audio_bytes=raw_webm,
+                mime_type="audio/webm",
+                file_path="",
+                cfg=plugin.cfg,
+                ffmpeg_path="/usr/bin/ffmpeg",
+            )
+        assert err == ""
+        assert resolved is not None
+        assert resolved.audio_format == "mp3"
+        assert len(transcode_calls) == 1
+        assert transcode_calls[0]["input_suffix"] == ".webm"
+        assert transcode_calls[0]["timeout_sec"] == float(plugin.cfg.timeout_sec)
+    finally:
+        await plugin.terminate()

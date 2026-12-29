@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import TYPE_CHECKING, Any
@@ -374,6 +375,7 @@ class GeminiClient:
     ) -> tuple[str, str]:
         """Transcribe resolved audio and return ``(text, per_call_error)`` race-free."""
         headers = self._build_headers(endpoint)
+        b64_data = audio.base64_data or await asyncio.to_thread(audio.get_base64)
         if endpoint.api_format == "openai_compat":
             url = build_openai_chat_url(endpoint.api_base)
             payload: dict[str, Any] = {
@@ -385,7 +387,7 @@ class GeminiClient:
                             {
                                 "type": "input_audio",
                                 "input_audio": {
-                                    "data": audio.base64_data,
+                                    "data": b64_data,
                                     "format": audio.audio_format,
                                 },
                             },
@@ -414,7 +416,7 @@ class GeminiClient:
                             {
                                 "inline_data": {
                                     "mime_type": mime_type,
-                                    "data": audio.base64_data,
+                                    "data": b64_data,
                                 }
                             },
                             {"text": instruction},

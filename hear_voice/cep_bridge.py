@@ -28,8 +28,10 @@ from typing import TYPE_CHECKING, Any, Literal
 from ._log import logger
 
 from .audio_resolver import (
+    UNLIMITED_AUDIO_SAFETY_BYTES,
     ResolvedAudio,
     _transcode_bytes_with_ffmpeg,
+    effective_max_audio_bytes,
     encode_audio_bytes,
     resolve_audio_ref,
 )
@@ -859,8 +861,13 @@ class HearVoiceCepBridge:
             cache_tone = "neutral"
 
         decode_value = "FFmpeg 就绪" if ffmpeg_ready else "仅 SILK/WAV"
+        audio_limit_label = (
+            "音频不限(自动转码)"
+            if effective_max_audio_bytes(cfg) is None
+            else f"音频上限 {cfg.max_audio_mb}MB"
+        )
         decode_detail = (
-            f"并发上限 {cfg.stt_max_concurrency} · 音频上限 {cfg.max_audio_mb}MB"
+            f"并发上限 {cfg.stt_max_concurrency} · {audio_limit_label}"
             + (" · WAV压缩" if cfg.compress_wav_before_upload else "")
         )
 
@@ -1127,11 +1134,24 @@ class HearVoiceCepBridge:
                 source_kind="direct",
             )
             if resolved is None and suffix == ".webm" and ffmpeg_path:
-                max_bytes = cfg.max_audio_mb * 1024 * 1024
+                configured_cap = effective_max_audio_bytes(cfg)
+                max_bytes = (
+                    UNLIMITED_AUDIO_SAFETY_BYTES
+                    if configured_cap is None
+                    else configured_cap
+                )
                 if len(raw) <= max_bytes:
+                    transcode_timeout = (
+                        max(60.0, float(cfg.timeout_sec))
+                        if len(raw) > 8 * 1024 * 1024
+                        else float(cfg.timeout_sec)
+                    )
                     try:
                         mp3_bytes = await _transcode_bytes_with_ffmpeg(
-                            ffmpeg_path, raw, input_suffix=".webm"
+                            ffmpeg_path,
+                            raw,
+                            input_suffix=".webm",
+                            timeout_sec=transcode_timeout,
                         )
                         if mp3_bytes and len(mp3_bytes) <= max_bytes:
                             resolved = await encode_audio_bytes(

@@ -315,7 +315,7 @@
     "description": "识别音频文件",
     "type": "bool",
     "default": true,
-    "hint": "开启后自动转写直发或引用消息中的常见音频文件附件（.mp3/.wav/.m4a/.flac/.ogg/.opus/.aac/.amr/.silk/.slk/.wma），严格受 max_audio_mb 大小上限与 SSRF 安全校验约束；非音频文件（如 .html/.zip/.mp4 等）自动忽略。"
+    "hint": "开启后自动转写直发或引用消息中的常见音频文件附件（.mp3/.wav/.m4a/.flac/.ogg/.opus/.aac/.amr/.silk/.slk/.wma），默认 max_audio_mb=0 时不限体积并自动 FFmpeg 压缩/分段转码，受内置安全顶与 SSRF 校验约束；非音频文件（如 .html/.zip/.mp4 等）自动忽略。"
   },
   "skip_self_quoted_voice": {
     "description": "跳过引用机器人自己发出的语音",

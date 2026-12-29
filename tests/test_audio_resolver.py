@@ -10,6 +10,7 @@ import tempfile
 import types
 import wave
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -507,7 +508,7 @@ async def test_max_audio_mb_zero_allows_over_20mb_and_real_ffmpeg_compress_and_s
 
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
-        return
+        pytest.skip("ffmpeg not available")
 
     # 35s stereo 44.1kHz PCM WAV (~6.1 MiB) compressed cleanly under 250 KiB and split into 2+ segments
     wav_bytes = make_wav_bytes(duration_ms=35000, sample_rate=44100)
@@ -533,3 +534,160 @@ async def test_max_audio_mb_zero_allows_over_20mb_and_real_ffmpeg_compress_and_s
     )
     assert len(segments) >= 2
     assert all(seg.audio_format == "mp3" and 0 < seg.size_bytes <= 120 * 1024 for seg in segments)
+
+
+@pytest.mark.asyncio
+async def test_r1_p0_p1_audio_resolver_limits_lazy_b64_cancel_kill_probe_and_seg_cleanup(tmp_path):
+    """P0 #2/#3 + P1 #4/#5 + P2 #6:
+    1) GEMINI_MAX_INLINE_BYTES leaves headroom below 20 MB SI after Base64; WHISPER < 25 MB SI.
+    2) encode_audio_bytes enforces UNLIMITED_AUDIO_SAFETY_BYTES and defers base64 for oversized audio.
+    3) CancelledError during FFmpeg transcode/split kills & reaps subprocess immediately.
+    4) cleanup_temp_files cleans aged hvstt_seg_* directories.
+    5) prepare_audio_for_deepseek uses lightweight duration probe on >=128 KiB MP3 without full WAV decode.
+    6) split_audio_for_target_limit detects truncation and aborts instead of silently dropping oversized segments.
+    """
+    from hear_voice.audio_resolver import (
+        GEMINI_MAX_INLINE_BYTES,
+        WHISPER_MAX_UPLOAD_BYTES,
+        split_audio_for_target_limit,
+    )
+
+    # 1) P0 #3: Base64 + JSON headroom below 20,000,000 bytes (20 MB SI); Whisper < 25,000,000 bytes
+    b64_gemini_bytes = ((GEMINI_MAX_INLINE_BYTES + 2) // 3) * 4
+    assert b64_gemini_bytes + 500_000 <= 20_000_000
+    assert WHISPER_MAX_UPLOAD_BYTES < 25_000_000
+
+    # 2) P2 #6: UNLIMITED_AUDIO_SAFETY_BYTES hard cap + lazy Base64 above GEMINI_MAX_INLINE_BYTES
+    cfg_unlim = HearVoiceConfig.from_mapping({"max_audio_mb": 0})
+    with patch("hear_voice.audio_resolver.UNLIMITED_AUDIO_SAFETY_BYTES", 1024):
+        too_huge = make_mp3_bytes() + (b"\x00" * 2048)
+        assert await encode_audio_bytes(too_huge, suffix=".mp3", cfg=cfg_unlim) is None
+
+    over_inline = make_mp3_bytes() + (b"\x00" * (GEMINI_MAX_INLINE_BYTES + 64))
+    res_lazy = await encode_audio_bytes(over_inline, suffix=".mp3", cfg=cfg_unlim)
+    assert res_lazy is not None
+    assert res_lazy.base64_data == ""  # deferred to avoid 3.3x RAM spike!
+    assert res_lazy.get_bytes() == over_inline
+    assert base64.b64decode(res_lazy.get_base64()) == over_inline
+
+    # 3) P1 #5: CancelledError kills and reaps FFmpeg subprocess in both _run_ffmpeg_transcode and split
+    class _CancelProc:
+        def __init__(self) -> None:
+            self.returncode = None
+            self.killed = False
+            self.waited = False
+
+        async def communicate(self):
+            raise asyncio.CancelledError()
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self):
+            self.waited = True
+            return -9
+
+    cproc1 = _CancelProc()
+    with patch("hear_voice.audio_resolver.asyncio.create_subprocess_exec", AsyncMock(return_value=cproc1)):
+        with pytest.raises(asyncio.CancelledError):
+            await encode_audio_bytes(b"#!AMR\n12345678", suffix=".amr", cfg=cfg_unlim, ffmpeg_path="ffmpeg")
+    assert cproc1.killed is True and cproc1.waited is True
+
+    cproc2 = _CancelProc()
+    small_mp3 = make_mp3_bytes()
+    small_resolved = ResolvedAudio(
+        base64_data="",
+        mime_type="audio/mpeg",
+        audio_format="mp3",
+        size_bytes=len(small_mp3),
+        raw_bytes=small_mp3,
+    )
+    with patch("hear_voice.audio_resolver.asyncio.create_subprocess_exec", AsyncMock(return_value=cproc2)):
+        with pytest.raises(asyncio.CancelledError):
+            await split_audio_for_target_limit(
+                small_resolved, ffmpeg_path="ffmpeg", max_bytes=1024 * 1024
+            )
+    assert cproc2.killed is True and cproc2.waited is True
+
+    # 4) P1 #5: cleanup_temp_files removes hvstt_seg_* directories
+    seg_dir = tmp_path / "hvstt_seg_orphan123"
+    seg_dir.mkdir()
+    (seg_dir / "seg_00000.mp3").write_bytes(b"123")
+    unrelated_dir = tmp_path / "other_dir"
+    unrelated_dir.mkdir()
+    with patch("hear_voice.audio_resolver._temp_dirs_set", return_value={str(tmp_path)}):
+        removed = cleanup_temp_files(older_than_sec=0)
+    assert removed == 1
+    assert not seg_dir.exists()
+    assert unrelated_dir.exists()
+
+    # 5) P0 #2: prepare_audio_for_deepseek skips full WAV transcode when lightweight probe detects >120s
+    long_mp3_blob = make_mp3_bytes() + (b"\x00" * (140 * 1024))
+    long_mp3_audio = ResolvedAudio(
+        base64_data="",
+        mime_type="audio/mpeg",
+        audio_format="mp3",
+        size_bytes=len(long_mp3_blob),
+        raw_bytes=long_mp3_blob,
+    )
+    with (
+        patch("hear_voice.audio_resolver.probe_audio_duration_sec", AsyncMock(return_value=360.0)) as mock_probe,
+        patch("hear_voice.audio_resolver._run_ffmpeg_transcode", AsyncMock()) as mock_trans,
+    ):
+        prep_long, err_long = await prepare_audio_for_deepseek(long_mp3_audio, ffmpeg_path="ffmpeg")
+    assert prep_long is None
+    assert "360.0s > 120s limit" in err_long
+    assert mock_probe.await_count == 1
+    assert mock_trans.await_count == 0
+
+    # 6) P1 #4: split_audio_for_target_limit detects truncation and aborts if segment still oversized
+    class _SegProc:
+        returncode = 0
+
+        async def communicate(self):
+            return b"", b""
+
+    async def _fake_split_many(*cmd, **kwargs):
+        out_pat = cmd[-1]
+        assert "seg_%05d" in out_pat
+        assert "-t" in cmd
+        work = Path(out_pat).parent
+        for idx in range(4):
+            (work / f"seg_{idx:05d}.mp3").write_bytes(make_mp3_bytes())
+        return _SegProc()
+
+    split_meta: dict[str, Any] = {}
+    with patch("hear_voice.audio_resolver.asyncio.create_subprocess_exec", side_effect=_fake_split_many):
+        segs = await split_audio_for_target_limit(
+            small_resolved,
+            ffmpeg_path="ffmpeg",
+            max_bytes=1024 * 1024,
+            max_segments=2,
+            meta_out=split_meta,
+        )
+    assert len(segs) == 2
+    assert split_meta["truncated"] is True
+    assert split_meta["total_produced"] == 4
+
+    async def _fake_split_oversized(*cmd, **kwargs):
+        out_pat = cmd[-1]
+        work = Path(out_pat).parent
+        (work / "seg_00000.mp3").write_bytes(b"A" * 500)
+        (work / "seg_00001.mp3").write_bytes(b"B" * 5000)  # exceeds max_bytes=1000
+        return _SegProc()
+
+    drop_meta: dict[str, Any] = {}
+    with (
+        patch("hear_voice.audio_resolver.asyncio.create_subprocess_exec", side_effect=_fake_split_oversized),
+        patch("hear_voice.audio_resolver._run_ffmpeg_transcode", AsyncMock(return_value=b"B" * 4000)),
+    ):
+        segs_bad = await split_audio_for_target_limit(
+            small_resolved,
+            ffmpeg_path="ffmpeg",
+            max_bytes=1000,
+            max_segments=4,
+            meta_out=drop_meta,
+        )
+    assert segs_bad == []
+    assert drop_meta["oversized_dropped"] is True
