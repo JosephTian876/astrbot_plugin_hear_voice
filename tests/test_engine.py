@@ -1001,3 +1001,218 @@ async def test_r1_p0_p1_deepseek_429_no_split_partial_no_cache_whisper_and_gemin
     assert mock_wav_big.await_args.kwargs.get("timeout_sec") == cfg_gem.timeout_sec
     assert mock_gem_call.await_count == 1  # Did NOT send oversized WAV inline!
     await eng_gem.close()
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_oversized_upload_gate_no_oom_p2_fallback_status_and_p3_segment_early_abort(tmp_path):
+    """P1-1 + P2-1 + P2-3 + P3-1:
+    1) Without FFmpeg OR when split returns [], Gemini & Whisper refuse oversized audio BEFORE calling
+       HTTP client or `get_base64()` (zero Base64 OOM, zero 400-WAV fallback on huge files!).
+    2) `transcribe_audio` with `primary=None` returns `(res, "ok")` consistently on `is_partial=True`.
+    3) Gemini `openai_compat` compresses compact `.ogg` that expands > 13 MiB after MP3 conversion
+       instead of jumping straight to segmentation.
+    4) Segmented loops abort remaining segments immediately on HTTP 401/403/429.
+    """
+    from unittest.mock import AsyncMock
+
+    from hear_voice.audio_resolver import GEMINI_MAX_INLINE_BYTES, WHISPER_MAX_UPLOAD_BYTES
+    from hear_voice.transcript_cache import TranscriptCache
+    from tests.conftest import make_mp3_bytes
+
+    small_mp3 = make_mp3_bytes()
+    small_audio = ResolvedAudio(
+        base64_data=base64.b64encode(small_mp3).decode("ascii"),
+        mime_type="audio/mpeg",
+        audio_format="mp3",
+        size_bytes=len(small_mp3),
+        raw_bytes=small_mp3,
+    )
+
+    class _NoB64Audio(ResolvedAudio):
+        def get_base64(self) -> str:
+            raise AssertionError("Must NEVER call get_base64() on unsplit oversized audio!")
+
+    huge_gem = _NoB64Audio(
+        base64_data="",
+        mime_type="audio/mpeg",
+        audio_format="mp3",
+        size_bytes=GEMINI_MAX_INLINE_BYTES + 5 * 1024 * 1024,
+        raw_bytes=small_mp3,
+    )
+    huge_wh = _NoB64Audio(
+        base64_data="",
+        mime_type="audio/mpeg",
+        audio_format="mp3",
+        size_bytes=WHISPER_MAX_UPLOAD_BYTES + 5 * 1024 * 1024,
+        raw_bytes=small_mp3,
+    )
+
+    ctx = FakeContext(
+        {
+            "gemini": FakeChatProvider(
+                provider_id="gemini",
+                provider_type="googlegenai_chat_completion",
+                api_base="https://generativelanguage.googleapis.com",
+                api_key="test-gemini-key",
+                model="gemini-2.5-flash",
+            ),
+            "openai_gem": FakeChatProvider(
+                provider_id="openai_gem",
+                provider_type="openai_chat_completion",
+                api_base="https://relay.example.invalid/v1",
+                api_key="test-oai-key",
+                model="gemini-2.5-flash",
+            ),
+            "whisper": FakeChatProvider(
+                provider_id="whisper",
+                provider_type="openai_whisper",
+                api_base="https://api.openai.com/v1",
+                api_key="test-wh-key",
+                model="whisper-1",
+            ),
+            "deepseek": FakeChatProvider(
+                provider_id="deepseek",
+                provider_type="openai_chat_completion",
+                api_base="https://api.deepseek.com/v1",
+                api_key="test-ds-key",
+                model="deepseek-flash",
+                provider_source_id="deepseek",
+            ),
+        }
+    )
+
+    # 1a) Gemini & Whisper WITHOUT FFmpeg -> hard gate blocks oversized upload & zero get_base64()
+    eng_gem = HearVoiceEngine(
+        ctx,
+        HearVoiceConfig.from_mapping({"provider_id": "gemini", "enable_fallback": False, "output_mode": "simple"}),
+    )
+    with (
+        patch.object(eng_gem, "_call_gemini_client", AsyncMock()) as mock_g,
+        patch("hear_voice.engine.transcode_audio_to_wav_resolved", AsyncMock()) as mock_w,
+    ):
+        res_no_ff, st_no_ff = await eng_gem.transcribe_audio(huge_gem, ffmpeg_path="", use_cache=False)
+    assert res_no_ff is None and st_no_ff.startswith("ffmpeg_unavailable_for_oversized_audio:")
+    assert mock_g.await_count == 0 and mock_w.await_count == 0
+
+    # 1b) Gemini WITH FFmpeg when split_audio_for_target_limit returns [] -> refuses oversized upload!
+    with (
+        patch("hear_voice.engine.compress_audio_for_target_limit", AsyncMock(return_value=huge_gem)),
+        patch("hear_voice.engine.split_audio_for_target_limit", AsyncMock(return_value=[])),
+        patch.object(eng_gem, "_call_gemini_client", AsyncMock()) as mock_g2,
+        patch("hear_voice.engine.transcode_audio_to_wav_resolved", AsyncMock()) as mock_w2,
+    ):
+        res_sp_fail, st_sp_fail = await eng_gem.transcribe_audio(
+            huge_gem, ffmpeg_path="/usr/bin/ffmpeg", use_cache=False
+        )
+    assert res_sp_fail is None and st_sp_fail.startswith("oversized_audio_split_failed:")
+    assert mock_g2.await_count == 0 and mock_w2.await_count == 0
+    await eng_gem.close()
+
+    # 1c) Whisper WITHOUT FFmpeg & WITH failed split -> hard gate blocks oversized upload!
+    eng_wh = HearVoiceEngine(
+        ctx,
+        HearVoiceConfig.from_mapping({"provider_id": "whisper", "enable_fallback": False}),
+    )
+    with patch.object(eng_wh, "_call_whisper_client", AsyncMock()) as mock_wh1:
+        res_wh_noff, st_wh_noff = await eng_wh.transcribe_audio(huge_wh, ffmpeg_path="", use_cache=False)
+    assert res_wh_noff is None and st_wh_noff.startswith("ffmpeg_unavailable_for_oversized_audio:")
+    assert mock_wh1.await_count == 0
+
+    with (
+        patch("hear_voice.engine.compress_audio_for_target_limit", AsyncMock(return_value=huge_wh)),
+        patch("hear_voice.engine.split_audio_for_target_limit", AsyncMock(return_value=[])),
+        patch.object(eng_wh, "_call_whisper_client", AsyncMock()) as mock_wh2,
+    ):
+        res_wh_sp, st_wh_sp = await eng_wh.transcribe_audio(
+            huge_wh, ffmpeg_path="/usr/bin/ffmpeg", use_cache=False
+        )
+    assert res_wh_sp is None and st_wh_sp.startswith("oversized_audio_split_failed:")
+    assert mock_wh2.await_count == 0
+    await eng_wh.close()
+
+    # 2) P2-1: primary is None + fallback returns partial -> status == "ok" and never cached!
+    eng_fbonly = HearVoiceEngine(
+        ctx,
+        HearVoiceConfig.from_mapping(
+            {"provider_id": "", "enable_fallback": True, "fallback_provider_id": "deepseek"}
+        ),
+        cache=TranscriptCache(db_path=str(tmp_path / "fbonly.sqlite3"), enabled=True),
+    )
+    ds_fb_seq = iter([("", "audio_prepare: duration 250.0s > 120s limit"), ("第一段", ""), ("", "http 503")])
+    _, fb_ep = await eng_fbonly.resolve_endpoints()
+    with (
+        patch.object(eng_fbonly, "_call_deepseek_client", AsyncMock(side_effect=lambda *a, **kw: next(ds_fb_seq))),
+        patch("hear_voice.engine.split_audio_for_target_limit", AsyncMock(return_value=[small_audio, small_audio])),
+    ):
+        res_fbo, st_fbo = await eng_fbonly.transcribe_audio(
+            small_audio, ffmpeg_path="/usr/bin/ffmpeg", primary=None, fallback=fb_ep
+        )
+    assert res_fbo is not None and res_fbo.is_partial is True
+    assert st_fbo == "ok"
+    assert eng_fbonly.cache.stats()["total_entries"] == 0
+    await eng_fbonly.close()
+
+    # 3) P2-3: Compact .ogg (<=13 MiB) converted to >13 MiB MP3 for openai_compat compresses before splitting!
+    eng_oai = HearVoiceEngine(
+        ctx,
+        HearVoiceConfig.from_mapping(
+            {"provider_id": "openai_gem", "enable_fallback": False, "output_mode": "simple"}
+        ),
+    )
+    compact_ogg = ResolvedAudio(
+        base64_data="AAAA",
+        mime_type="audio/ogg",
+        audio_format="ogg",
+        size_bytes=8 * 1024 * 1024,
+        raw_bytes=b"OggS",
+    )
+    expanded_mp3 = ResolvedAudio(
+        base64_data="",
+        mime_type="audio/mpeg",
+        audio_format="mp3",
+        size_bytes=GEMINI_MAX_INLINE_BYTES + 2 * 1024 * 1024,
+        raw_bytes=small_mp3,
+    )
+    with (
+        patch("hear_voice.engine.transcode_audio_for_openai_input_audio", AsyncMock(return_value=expanded_mp3)),
+        patch("hear_voice.engine.compress_audio_for_target_limit", AsyncMock(return_value=small_audio)) as mock_recomp,
+        patch("hear_voice.engine.split_audio_for_target_limit", AsyncMock()) as mock_nosplit,
+        patch.object(eng_oai, "_call_gemini_client", AsyncMock(return_value=("单发压缩成功", ""))),
+    ):
+        res_oai, st_oai = await eng_oai.transcribe_audio(
+            compact_ogg, ffmpeg_path="/usr/bin/ffmpeg", use_cache=False
+        )
+    assert st_oai == "ok" and res_oai is not None and res_oai.transcript == "单发压缩成功"
+    assert mock_recomp.await_count == 1
+    assert mock_nosplit.await_count == 0
+    await eng_oai.close()
+
+    # 4) P3-1: Fatal 429/401 on segment 2 aborts remaining segments immediately (no 10-call storm!)
+    eng_abort = HearVoiceEngine(
+        ctx,
+        HearVoiceConfig.from_mapping({"provider_id": "deepseek", "enable_fallback": False}),
+    )
+    seg_calls = 0
+
+    async def _ds_429_on_seg2(*_a, **_kw):
+        nonlocal seg_calls
+        seg_calls += 1
+        if seg_calls == 1:
+            return "", "audio_prepare: duration 600.0s > 120s limit"
+        if seg_calls == 2:
+            return "第一段成功", ""
+        return "", "HTTP 429: rate_limit_exceeded"
+
+    with (
+        patch.object(eng_abort, "_call_deepseek_client", side_effect=_ds_429_on_seg2),
+        patch(
+            "hear_voice.engine.split_audio_for_target_limit",
+            AsyncMock(return_value=[small_audio] * 6),
+        ),
+    ):
+        res_ab, st_ab = await eng_abort.transcribe_audio(
+            small_audio, ffmpeg_path="/usr/bin/ffmpeg", use_cache=False
+        )
+    assert st_ab == "ok" and res_ab is not None and res_ab.is_partial is True
+    assert seg_calls == 3  # 1 initial + seg 0 ok + seg 1 HTTP 429 -> aborted segs 2..5 immediately!
+    await eng_abort.close()

@@ -691,3 +691,69 @@ async def test_r1_p0_p1_audio_resolver_limits_lazy_b64_cancel_kill_probe_and_seg
         )
     assert segs_bad == []
     assert drop_meta["oversized_dropped"] is True
+
+
+@pytest.mark.asyncio
+async def test_r2_p2_ffprobe_guard_nonfinite_duration_and_smart_bitrate_skip():
+    """P2-2 + P2-3:
+    1) `_find_ffprobe_for_ffmpeg("")` returns `""` (never invokes system PATH ffprobe when ffmpeg disabled).
+    2) `probe_audio_duration_sec` rejects `inf`/`nan` cleanly.
+    3) `compress_audio_for_target_limit` skips all 3 full-file transcodes when duration cannot fit 16kbps,
+       and jumps directly to `24k` when `48k` cannot fit.
+    """
+    from hear_voice.audio_resolver import (
+        _find_ffprobe_for_ffmpeg,
+        compress_audio_for_target_limit,
+        probe_audio_duration_sec,
+    )
+
+    assert _find_ffprobe_for_ffmpeg("") == ""
+
+    # Non-finite ffprobe duration (`inf` / `nan`) returns None cleanly
+    class _InfProc:
+        returncode = 0
+
+        async def communicate(self):
+            return b"inf\n", b""
+
+    with (
+        patch("hear_voice.audio_resolver._find_ffprobe_for_ffmpeg", return_value="/usr/bin/ffprobe"),
+        patch("hear_voice.audio_resolver.asyncio.create_subprocess_exec", AsyncMock(return_value=_InfProc())),
+    ):
+        assert await probe_audio_duration_sec(make_mp3_bytes(), ffmpeg_path="/usr/bin/ffmpeg") is None
+
+    # 2.5-hour (9000s) recording targeting 13 MiB -> 9000*1900 > 13.6 MiB -> 0 wasted transcode attempts!
+    huge_dummy = ResolvedAudio(
+        base64_data="",
+        mime_type="audio/mpeg",
+        audio_format="mp3",
+        size_bytes=20 * 1024 * 1024,
+        raw_bytes=make_mp3_bytes(),
+    )
+    with (
+        patch("hear_voice.audio_resolver.probe_audio_duration_sec", AsyncMock(return_value=9000.0)),
+        patch("hear_voice.audio_resolver._run_ffmpeg_transcode", AsyncMock()) as mock_trans_skip,
+    ):
+        out_skip = await compress_audio_for_target_limit(
+            huge_dummy, ffmpeg_path="/usr/bin/ffmpeg", target_bytes=13 * 1024 * 1024
+        )
+    assert out_skip is huge_dummy
+    assert mock_trans_skip.await_count == 0
+
+    # 45-minute (2700s) recording targeting 13 MiB -> skips 48k (~17 MB) and jumps straight to 24k!
+    seen_bitrates: list[str] = []
+
+    async def _spy_transcode(_ff, _raw, *, output_args, **_kw):
+        if "-b:a" in output_args:
+            seen_bitrates.append(output_args[output_args.index("-b:a") + 1])
+        return make_mp3_bytes()
+
+    with (
+        patch("hear_voice.audio_resolver.probe_audio_duration_sec", AsyncMock(return_value=2700.0)),
+        patch("hear_voice.audio_resolver._run_ffmpeg_transcode", side_effect=_spy_transcode),
+    ):
+        out_24k = await compress_audio_for_target_limit(
+            huge_dummy, ffmpeg_path="/usr/bin/ffmpeg", target_bytes=13 * 1024 * 1024
+        )
+    assert seen_bitrates == ["24k"]
+    assert out_24k.size_bytes <= 13 * 1024 * 1024

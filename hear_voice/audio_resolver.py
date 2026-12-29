@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import io
 import ipaddress
+import math
 import os
 import re
 import shutil
@@ -156,21 +157,22 @@ async def _terminate_subprocess_safe(proc: asyncio.subprocess.Process | None) ->
     except Exception:
         pass
     try:
-        await proc.wait()
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
     except BaseException:
         pass
 
 
 def _find_ffprobe_for_ffmpeg(ffmpeg_path: str) -> str:
-    """Locate ffprobe alongside ``ffmpeg_path`` or on PATH."""
-    if ffmpeg_path:
-        base_dir = os.path.dirname(ffmpeg_path)
-        base_name = os.path.basename(ffmpeg_path)
-        stem, ext = os.path.splitext(base_name)
-        if stem.lower() == "ffmpeg":
-            candidate = os.path.join(base_dir, f"ffprobe{ext}") if base_dir else f"ffprobe{ext}"
-            if os.path.isfile(candidate):
-                return candidate
+    """Locate ffprobe alongside ``ffmpeg_path`` (or PATH only when ``ffmpeg_path`` is enabled)."""
+    if not ffmpeg_path:
+        return ""
+    base_dir = os.path.dirname(ffmpeg_path)
+    base_name = os.path.basename(ffmpeg_path)
+    stem, ext = os.path.splitext(base_name)
+    if stem.lower() == "ffmpeg":
+        candidate = os.path.join(base_dir, f"ffprobe{ext}") if base_dir else f"ffprobe{ext}"
+        if os.path.isfile(candidate):
+            return candidate
     return shutil.which("ffprobe") or ""
 
 
@@ -254,7 +256,7 @@ async def probe_audio_duration_sec(
             if raw_val:
                 try:
                     dur = float(raw_val[0].strip())
-                    if dur > 0.0:
+                    if math.isfinite(dur) and dur > 0.0:
                         return dur
                 except ValueError:
                     pass
@@ -264,7 +266,7 @@ async def probe_audio_duration_sec(
             if m:
                 hours, mins, secs = int(m.group(1)), int(m.group(2)), float(m.group(3))
                 dur = hours * 3600.0 + mins * 60.0 + secs
-                if dur > 0.0:
+                if math.isfinite(dur) and dur > 0.0:
                     return dur
         return None
     except asyncio.CancelledError:
@@ -886,8 +888,31 @@ async def compress_audio_for_target_limit(
     in_suffix = f".{src_fmt}" if src_fmt and src_fmt != "unknown" else ".bin"
     effective_timeout = max(60.0, float(timeout_sec or _SUBPROCESS_TIMEOUT_SEC))
 
+    # Smart duration-aware bitrate selection: avoid burning 3 full-file transcodes on
+    # multi-hour recordings that cannot fit even at 16kbps (let segmentation handle in 1 pass),
+    # and start directly at the highest bitrate expected to fit `target_bytes`.
+    candidate_bitrates: list[str] = ["48k", "24k", "16k"]
+    probed_dur = await probe_audio_duration_sec(
+        src_bytes, ffmpeg_path=ffmpeg_path, input_suffix=in_suffix
+    )
+    if probed_dur is not None and probed_dur > 0.0:
+        # At 16kbps (~2000 B/s + small framing), below 1900 B/s is physically unattainable.
+        if probed_dur * 1900.0 > float(target_bytes):
+            logger.info(
+                f"[HearVoice] 音频时长过长 ({probed_dur:.0f}s)，即便 16k 压缩也超过目标体积 "
+                f"({target_bytes} bytes)，跳过整包压缩直接交由分段转码"
+            )
+            return audio
+        est_rates: tuple[tuple[str, float], ...] = (
+            ("48k", 6300.0),
+            ("24k", 3200.0),
+            ("16k", 2150.0),
+        )
+        fitting = [br for br, bps in est_rates if probed_dur * bps <= float(target_bytes) * 1.05]
+        candidate_bitrates = fitting if fitting else ["16k"]
+
     best_audio = audio
-    for bitrate in ("48k", "24k", "16k"):
+    for bitrate in candidate_bitrates:
         try:
             compressed = await _run_ffmpeg_transcode(
                 ffmpeg_path,
