@@ -70,9 +70,22 @@ _MAX_REDIRECT_HOPS = 3
 _SUBPROCESS_TIMEOUT_SEC = 30.0
 WAV_COMPRESS_MIN_BYTES = 64 * 1024
 
+UNLIMITED_AUDIO_SAFETY_BYTES = 512 * 1024 * 1024
+GEMINI_MAX_INLINE_BYTES = 15 * 1024 * 1024
+WHISPER_MAX_UPLOAD_BYTES = 24 * 1024 * 1024
+MAX_AUDIO_SEGMENTS = 12
+
 DEEPSEEK_MAX_AUDIO_BYTES = 8 * 1024 * 1024
 DEEPSEEK_MAX_DURATION_SEC = 120.0
 DEEPSEEK_SUPPORTED_WAV_RATES = frozenset({8000, 16000, 22050, 24000, 32000, 44100, 48000})
+
+
+def effective_max_audio_bytes(cfg: HearVoiceConfig) -> int | None:
+    """Return configured hard audio size cap in bytes, or None when ``max_audio_mb == 0``."""
+    mb = getattr(cfg, "max_audio_mb", 0)
+    if isinstance(mb, bool) or not isinstance(mb, (int, float)) or mb <= 0:
+        return None
+    return int(mb * 1024 * 1024)
 
 
 @dataclass(frozen=True)
@@ -702,6 +715,204 @@ async def compress_wav_for_llm_upload(
     return audio
 
 
+async def compress_audio_for_target_limit(
+    audio: ResolvedAudio,
+    *,
+    ffmpeg_path: str,
+    target_bytes: int,
+    timeout_sec: float | None = None,
+) -> ResolvedAudio:
+    """Progressively compress oversized audio with FFmpeg mono MP3 to fit ``target_bytes``.
+
+    Preserves ``source_raw_bytes`` and canonical ``content_sha256``. Returns the
+    smallest version achieved (or original ``audio`` when already within budget
+    or FFmpeg is unavailable).
+    """
+    if target_bytes <= 0 or audio.size_bytes <= target_bytes or not ffmpeg_path:
+        return audio
+
+    try:
+        src_bytes = audio.source_raw_bytes if audio.source_raw_bytes is not None else audio.get_bytes()
+    except Exception:
+        return audio
+    if not src_bytes:
+        return audio
+
+    sha256 = audio.get_sha256()
+    src_fmt = audio.source_format or audio.audio_format or detect_audio_format_bytes(src_bytes)
+    in_suffix = f".{src_fmt}" if src_fmt and src_fmt != "unknown" else ".bin"
+    effective_timeout = max(60.0, float(timeout_sec or _SUBPROCESS_TIMEOUT_SEC))
+
+    best_audio = audio
+    for bitrate in ("48k", "24k", "16k"):
+        try:
+            compressed = await _run_ffmpeg_transcode(
+                ffmpeg_path,
+                src_bytes,
+                input_suffix=in_suffix,
+                output_suffix=".mp3",
+                output_args=("-c:a", "libmp3lame", "-ar", "16000", "-ac", "1", "-b:a", bitrate),
+                timeout_sec=effective_timeout,
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[HearVoice] 超限音频自动压缩 ({bitrate} MP3) 失败: {type(exc).__name__}"
+            )
+            continue
+        if 0 < len(compressed) < best_audio.size_bytes:
+            b64 = await asyncio.to_thread(
+                lambda data=compressed: base64.b64encode(data).decode("ascii")
+            )
+            best_audio = ResolvedAudio(
+                base64_data=b64,
+                mime_type="audio/mpeg",
+                audio_format="mp3",
+                size_bytes=len(compressed),
+                source_kind=audio.source_kind,
+                raw_bytes=compressed,
+                source_raw_bytes=src_bytes,
+                source_format=src_fmt,
+                content_sha256=sha256,
+            )
+        if best_audio.size_bytes <= target_bytes:
+            return best_audio
+
+    return best_audio
+
+
+async def split_audio_for_target_limit(
+    audio: ResolvedAudio,
+    *,
+    ffmpeg_path: str,
+    max_bytes: int,
+    max_duration_sec: float | None = None,
+    output_format: Literal["mp3", "ogg"] = "mp3",
+    max_segments: int = MAX_AUDIO_SEGMENTS,
+    timeout_sec: float | None = None,
+) -> list[ResolvedAudio]:
+    """Split oversized or over-duration audio into bounded FFmpeg segments in one pass."""
+    if not ffmpeg_path:
+        return []
+    try:
+        src_bytes = audio.source_raw_bytes if audio.source_raw_bytes is not None else audio.get_bytes()
+    except Exception:
+        return []
+    if not src_bytes:
+        return []
+
+    src_fmt = audio.source_format or audio.audio_format or detect_audio_format_bytes(src_bytes)
+    in_suffix = f".{src_fmt}" if src_fmt and src_fmt != "unknown" else ".bin"
+    effective_timeout = max(60.0, float(timeout_sec or _SUBPROCESS_TIMEOUT_SEC))
+
+    if output_format == "ogg":
+        codec_args = ("-c:a", "libopus", "-ar", "48000", "-ac", "1", "-b:a", "32k")
+        out_ext = ".ogg"
+        mime_type = "audio/ogg"
+        bytes_per_sec = 4800.0
+    else:
+        codec_args = ("-c:a", "libmp3lame", "-ar", "16000", "-ac", "1", "-b:a", "32k")
+        out_ext = ".mp3"
+        mime_type = "audio/mpeg"
+        bytes_per_sec = 4800.0
+
+    budget_sec = max(15.0, (max_bytes * 0.8) / bytes_per_sec)
+    seg_sec = min(budget_sec, float(max_duration_sec)) if max_duration_sec else budget_sec
+    seg_sec = max(10.0, seg_sec)
+
+    work_dir = ""
+    try:
+        work_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix=_TEMP_PREFIX + "seg_")
+        in_path = os.path.join(work_dir, f"input{in_suffix}")
+        out_pattern = os.path.join(work_dir, f"seg_%03d{out_ext}")
+
+        def _write_src() -> None:
+            with open(in_path, "wb") as fh:
+                fh.write(src_bytes)
+
+        await asyncio.to_thread(_write_src)
+        kwargs: dict[str, Any] = {
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_path,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            in_path,
+            "-f",
+            "segment",
+            "-segment_time",
+            f"{seg_sec:.1f}",
+            "-reset_timestamps",
+            "1",
+            *codec_args,
+            out_pattern,
+            **kwargs,
+        )
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=effective_timeout)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+            logger.warning("[HearVoice] 超限音频分段转码超时")
+            return []
+
+        if proc.returncode != 0:
+            err_msg = (stderr or b"").decode(errors="ignore")[:200]
+            logger.warning(f"[HearVoice] 超限音频分段转码失败 (rc={proc.returncode}): {err_msg}")
+            return []
+
+        def _read_segments() -> list[bytes]:
+            names = sorted(
+                n for n in os.listdir(work_dir) if n.startswith("seg_") and n.endswith(out_ext)
+            )
+            chunks: list[bytes] = []
+            for name in names[: max(1, max_segments)]:
+                with open(os.path.join(work_dir, name), "rb") as fh:
+                    chunk = fh.read()
+                if chunk:
+                    chunks.append(chunk)
+            return chunks
+
+        raw_segments = await asyncio.to_thread(_read_segments)
+        results: list[ResolvedAudio] = []
+        for seg_bytes in raw_segments:
+            if max_bytes > 0 and len(seg_bytes) > max_bytes:
+                continue
+            b64 = await asyncio.to_thread(
+                lambda data=seg_bytes: base64.b64encode(data).decode("ascii")
+            )
+            results.append(
+                ResolvedAudio(
+                    base64_data=b64,
+                    mime_type=mime_type,
+                    audio_format=output_format,
+                    size_bytes=len(seg_bytes),
+                    source_kind=audio.source_kind,
+                    raw_bytes=seg_bytes,
+                    source_raw_bytes=seg_bytes,
+                    source_format=output_format,
+                    content_sha256=hashlib.sha256(seg_bytes).hexdigest(),
+                )
+            )
+        return results
+    except Exception as exc:
+        logger.warning(f"[HearVoice] 超限音频分段转码异常: {type(exc).__name__}")
+        return []
+    finally:
+        if work_dir:
+            await asyncio.to_thread(shutil.rmtree, work_dir, True)
+
+
 async def transcode_audio_for_openai_input_audio(
     audio: ResolvedAudio,
     *,
@@ -944,15 +1155,18 @@ async def encode_audio_bytes(
     source_kind: Literal["direct", "quoted"] = "direct",
 ) -> ResolvedAudio | None:
     """Normalize raw audio bytes into base64 payload within configured size limits."""
-    max_bytes = cfg.max_audio_mb * 1024 * 1024
+    max_bytes = effective_max_audio_bytes(cfg)
     if not raw_bytes:
         return None
-    if len(raw_bytes) > max_bytes:
+    if max_bytes is not None and len(raw_bytes) > max_bytes:
         logger.warning(
             f"[HearVoice] 音频体积超限 ({len(raw_bytes)} bytes > {max_bytes} bytes)，已拒收"
         )
         return None
 
+    transcode_timeout = (
+        max(60.0, float(cfg.timeout_sec)) if len(raw_bytes) > 8 * 1024 * 1024 else None
+    )
     fmt = detect_audio_format_bytes(raw_bytes, suffix=suffix)
 
     if fmt == "mp3":
@@ -973,14 +1187,16 @@ async def encode_audio_bytes(
         except Exception as exc:
             logger.warning(f"[HearVoice] SILK 语音解码失败: {type(exc).__name__}")
             return None
-        if len(wav_bytes) <= max_bytes:
+        if max_bytes is None or len(wav_bytes) <= max_bytes:
             b64 = await asyncio.to_thread(lambda: base64.b64encode(wav_bytes).decode("ascii"))
             return ResolvedAudio(
                 b64, "audio/wav", "wav", len(wav_bytes), source_kind, raw_bytes=wav_bytes
             )
         if ffmpeg_path:
             try:
-                mp3_bytes = await _transcode_bytes_with_ffmpeg(ffmpeg_path, wav_bytes, input_suffix=".wav")
+                mp3_bytes = await _transcode_bytes_with_ffmpeg(
+                    ffmpeg_path, wav_bytes, input_suffix=".wav", timeout_sec=transcode_timeout
+                )
             except Exception as exc:
                 logger.warning(f"[HearVoice] SILK 解码后 WAV 转码 MP3 失败: {type(exc).__name__}")
                 return None
@@ -1018,12 +1234,12 @@ async def encode_audio_bytes(
             return None
         try:
             mp3_bytes = await _transcode_bytes_with_ffmpeg(
-                ffmpeg_path, raw_bytes, input_suffix=f".{fmt}"
+                ffmpeg_path, raw_bytes, input_suffix=f".{fmt}", timeout_sec=transcode_timeout
             )
         except Exception as exc:
             logger.warning(f"[HearVoice] ffmpeg 转码 {fmt} 失败: {type(exc).__name__}: {exc}")
             return None
-        if len(mp3_bytes) <= max_bytes:
+        if max_bytes is None or len(mp3_bytes) <= max_bytes:
             b64 = await asyncio.to_thread(lambda: base64.b64encode(mp3_bytes).decode("ascii"))
             return ResolvedAudio(
                 b64,
@@ -1042,18 +1258,21 @@ async def encode_audio_bytes(
     return None
 
 
-async def _read_bounded_response_bytes(resp: aiohttp.ClientResponse, max_bytes: int) -> bytes | None:
+async def _read_bounded_response_bytes(
+    resp: aiohttp.ClientResponse, max_bytes: int | None
+) -> bytes | None:
+    limit = UNLIMITED_AUDIO_SAFETY_BYTES if max_bytes is None or max_bytes <= 0 else max_bytes
     content_length = resp.headers.get("Content-Length")
     if content_length:
         try:
-            if int(content_length) > max_bytes:
+            if int(content_length) > limit:
                 return None
         except ValueError:
             pass
     buf = bytearray()
     async for chunk in resp.content.iter_chunked(65536):
         buf.extend(chunk)
-        if len(buf) > max_bytes:
+        if len(buf) > limit:
             return None
     return bytes(buf)
 
@@ -1065,7 +1284,7 @@ async def _download_remote_audio_with_status(
     trusted_platform_url: bool = False,
 ) -> tuple[bytes | None, str, int | None, bool]:
     """Download remote HTTP(S) audio safely, returning ``(data, suffix, status, blocked_by_guard)``."""
-    max_bytes = cfg.max_audio_mb * 1024 * 1024
+    max_bytes = effective_max_audio_bytes(cfg)
     current_url = url
 
     for _hop in range(_MAX_REDIRECT_HOPS + 1):
@@ -1138,7 +1357,7 @@ async def download_trusted_loopback_url(url: str, cfg: HearVoiceConfig) -> tuple
         if not is_loopback_host(host) or not cfg.allow_napcat_local_record_url:
             return None, ""
 
-    max_bytes = cfg.max_audio_mb * 1024 * 1024
+    max_bytes = effective_max_audio_bytes(cfg)
     timeout = aiohttp.ClientTimeout(total=cfg.timeout_sec)
     try:
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as sess:
@@ -1154,7 +1373,8 @@ async def download_trusted_loopback_url(url: str, cfg: HearVoiceConfig) -> tuple
         return None, ""
 
 
-def _decode_inline_base64_ref(ref: str, max_bytes: int) -> tuple[bytes | None, str]:
+def _decode_inline_base64_ref(ref: str, max_bytes: int | None) -> tuple[bytes | None, str]:
+    limit = UNLIMITED_AUDIO_SAFETY_BYTES if max_bytes is None or max_bytes <= 0 else max_bytes
     raw = (ref or "").strip()
     if raw.startswith("base64://"):
         payload = raw[len("base64://") :].strip()
@@ -1184,13 +1404,13 @@ def _decode_inline_base64_ref(ref: str, max_bytes: int) -> tuple[bytes | None, s
     else:
         return None, ""
 
-    if not payload or len(payload) > (max_bytes * 4) // 3 + 64:
+    if not payload or len(payload) > (limit * 4) // 3 + 64:
         return None, ""
     try:
         decoded = base64.b64decode(payload, validate=False)
     except Exception:
         return None, ""
-    if not decoded or len(decoded) > max_bytes:
+    if not decoded or len(decoded) > limit:
         return None, ""
     return decoded, suffix
 
@@ -1717,8 +1937,9 @@ async def _call_onebot_file_fallback(
         if needs_meta_enrich:
             await _enrich_quoted_file_meta_via_get_msg(call_action, voice, meta)
 
-    max_bytes = cfg.max_audio_mb * 1024 * 1024
-    if meta.file_size is not None and meta.file_size > max_bytes:
+    max_bytes = effective_max_audio_bytes(cfg)
+    read_limit = UNLIMITED_AUDIO_SAFETY_BYTES if max_bytes is None else max_bytes
+    if max_bytes is not None and meta.file_size is not None and meta.file_size > max_bytes:
         logger.warning(
             f"[HearVoice] 音频文件体积超限 ({meta.file_size} bytes > {max_bytes} bytes, "
             f"name={meta.filename or 'unknown'})，下载前已拒收"
@@ -1803,17 +2024,17 @@ async def _call_onebot_file_fallback(
                 remapped = remap_local_path(target_str, cfg)
                 if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
                     raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
-                    if raw_bytes and len(raw_bytes) <= max_bytes:
+                    if raw_bytes and len(raw_bytes) <= read_limit:
                         return raw_bytes, _prefer_audio_suffix(os.path.splitext(remapped)[1], meta.suffix)
             continue
 
         lookup = data_inner if isinstance(data_inner, dict) and data_inner else result
 
         b64 = str(lookup.get("base64", "") or "").strip()
-        if b64 and len(b64) <= (max_bytes * 4) // 3 + 64:
+        if b64 and len(b64) <= (read_limit * 4) // 3 + 64:
             try:
                 decoded = await asyncio.to_thread(base64.b64decode, b64)
-                if decoded and len(decoded) <= max_bytes:
+                if decoded and len(decoded) <= read_limit:
                     return decoded, meta.suffix
             except Exception:
                 pass
@@ -1841,7 +2062,7 @@ async def _call_onebot_file_fallback(
             remapped = remap_local_path(target, cfg)
             if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
                 raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
-                if raw_bytes and len(raw_bytes) <= max_bytes:
+                if raw_bytes and len(raw_bytes) <= read_limit:
                     return raw_bytes, _prefer_audio_suffix(os.path.splitext(remapped)[1], meta.suffix)
 
     return None, ""
@@ -1865,7 +2086,8 @@ async def _call_onebot_fallback(event: Any, record_comp: Any, cfg: HearVoiceConf
         attempts.append(("get_file", {"file": token}))
         attempts.append(("get_file", {"file_id": token}))
 
-    max_bytes = cfg.max_audio_mb * 1024 * 1024
+    max_bytes = effective_max_audio_bytes(cfg)
+    read_limit = UNLIMITED_AUDIO_SAFETY_BYTES if max_bytes is None else max_bytes
     for action, params in attempts:
         try:
             result = await call_action(action, **params)
@@ -1879,17 +2101,17 @@ async def _call_onebot_fallback(event: Any, record_comp: Any, cfg: HearVoiceConf
             remapped = remap_local_path(data_inner.strip(), cfg)
             if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
                 raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
-                if raw_bytes and len(raw_bytes) <= max_bytes:
+                if raw_bytes and len(raw_bytes) <= read_limit:
                     return raw_bytes, os.path.splitext(remapped)[1]
             continue
 
         lookup = data_inner if isinstance(data_inner, dict) and data_inner else result
 
         b64 = str(lookup.get("base64", "") or "").strip()
-        if b64 and len(b64) <= (max_bytes * 4) // 3 + 64:
+        if b64 and len(b64) <= (read_limit * 4) // 3 + 64:
             try:
                 decoded = await asyncio.to_thread(base64.b64decode, b64)
-                if decoded and len(decoded) <= max_bytes:
+                if decoded and len(decoded) <= read_limit:
                     return decoded, ".mp3" if action == "get_record" else ""
             except Exception:
                 pass
@@ -1915,19 +2137,20 @@ async def _call_onebot_fallback(event: Any, record_comp: Any, cfg: HearVoiceConf
             remapped = remap_local_path(target, cfg)
             if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
                 raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
-                if raw_bytes and len(raw_bytes) <= max_bytes:
+                if raw_bytes and len(raw_bytes) <= read_limit:
                     return raw_bytes, os.path.splitext(remapped)[1]
 
     return None, ""
 
 
-def _read_file_bounded_sync(path: str, max_bytes: int) -> bytes | None:
+def _read_file_bounded_sync(path: str, max_bytes: int | None) -> bytes | None:
+    limit = UNLIMITED_AUDIO_SAFETY_BYTES if max_bytes is None or max_bytes <= 0 else max_bytes
     try:
         size = os.path.getsize(path)
-        if size <= 0 or size > max_bytes:
+        if size <= 0 or size > limit:
             return None
         with open(path, "rb") as fh:
-            return fh.read(max_bytes + 1)
+            return fh.read(limit + 1)
     except OSError:
         return None
 
@@ -1983,11 +2206,12 @@ async def _resolve_file_audio(
     ffmpeg_path: str = "",
 ) -> ResolvedAudio | None:
     """Resolve and normalize a ``File`` audio attachment safely without sync ``File.file`` access."""
-    max_bytes = cfg.max_audio_mb * 1024 * 1024
+    max_bytes = effective_max_audio_bytes(cfg)
+    read_limit = UNLIMITED_AUDIO_SAFETY_BYTES if max_bytes is None else max_bytes
     meta = _extract_file_metadata(event, voice)
 
     # 0. Pre-download size ceiling check whenever platform metadata reports file_size.
-    if meta.file_size is not None and meta.file_size > max_bytes:
+    if max_bytes is not None and meta.file_size is not None and meta.file_size > max_bytes:
         logger.warning(
             f"[HearVoice] 音频文件体积超限 ({meta.file_size} bytes > {max_bytes} bytes, "
             f"name={meta.filename or 'unknown'})，下载前已拒收"
@@ -2021,7 +2245,7 @@ async def _resolve_file_audio(
         if exists:
             if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
                 raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
-                if raw_bytes and len(raw_bytes) <= max_bytes:
+                if raw_bytes and len(raw_bytes) <= read_limit:
                     encoded = await encode_audio_bytes(
                         raw_bytes,
                         suffix=_prefer_audio_suffix(os.path.splitext(remapped)[1], meta.suffix),
@@ -2112,7 +2336,7 @@ async def _resolve_file_audio(
                         raw_bytes = await asyncio.to_thread(
                             _read_file_bounded_sync, remapped, max_bytes
                         )
-                        if raw_bytes and len(raw_bytes) <= max_bytes:
+                        if raw_bytes and len(raw_bytes) <= read_limit:
                             encoded = await encode_audio_bytes(
                                 raw_bytes,
                                 suffix=_prefer_audio_suffix(
@@ -2139,7 +2363,8 @@ async def resolve_voice_audio(
     if voice.source_component_kind == "file":
         return await _resolve_file_audio(event, voice, cfg, ffmpeg_path=ffmpeg_path)
 
-    max_bytes = cfg.max_audio_mb * 1024 * 1024
+    max_bytes = effective_max_audio_bytes(cfg)
+    read_limit = UNLIMITED_AUDIO_SAFETY_BYTES if max_bytes is None else max_bytes
     refs = _candidate_refs(voice.component)
 
     # 1. Inline base64:// or data: URI payloads
@@ -2168,7 +2393,7 @@ async def resolve_voice_audio(
         if exists:
             if await asyncio.to_thread(is_safe_local_audio_path, remapped, cfg):
                 raw_bytes = await asyncio.to_thread(_read_file_bounded_sync, remapped, max_bytes)
-                if raw_bytes and len(raw_bytes) <= max_bytes:
+                if raw_bytes and len(raw_bytes) <= read_limit:
                     encoded = await encode_audio_bytes(
                         raw_bytes,
                         suffix=os.path.splitext(remapped)[1],

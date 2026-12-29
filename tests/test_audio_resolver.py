@@ -487,3 +487,49 @@ async def test_ffmpeg_async_transcoding_and_timeout_kills_process():
         res_fail = await encode_audio_bytes(b"#!AMR\n12345678", suffix=".amr", cfg=cfg, ffmpeg_path="ffmpeg")
         assert res_fail is None
         assert timeout_proc.killed is True
+
+
+@pytest.mark.asyncio
+async def test_max_audio_mb_zero_allows_over_20mb_and_real_ffmpeg_compress_and_split():
+    from hear_voice.audio_resolver import (
+        compress_audio_for_target_limit,
+        effective_max_audio_bytes,
+        find_ffmpeg,
+        split_audio_for_target_limit,
+    )
+
+    cfg = HearVoiceConfig.from_mapping({"max_audio_mb": 0})
+    assert effective_max_audio_bytes(cfg) is None
+    big_mp3 = make_mp3_bytes() + (b"\x00" * (21 * 1024 * 1024))
+    resolved = await encode_audio_bytes(big_mp3, suffix=".mp3", cfg=cfg)
+    assert resolved is not None
+    assert resolved.size_bytes == len(big_mp3)
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return
+
+    # 35s stereo 44.1kHz PCM WAV (~6.1 MiB) compressed cleanly under 250 KiB and split into 2+ segments
+    wav_bytes = make_wav_bytes(duration_ms=35000, sample_rate=44100)
+    big_wav = ResolvedAudio(
+        base64_data=base64.b64encode(wav_bytes).decode("ascii"),
+        mime_type="audio/wav",
+        audio_format="wav",
+        size_bytes=len(wav_bytes),
+        raw_bytes=wav_bytes,
+        source_raw_bytes=wav_bytes,
+        source_format="wav",
+    )
+    orig_sha = big_wav.get_sha256()
+    compressed = await compress_audio_for_target_limit(
+        big_wav, ffmpeg_path=ffmpeg, target_bytes=250 * 1024
+    )
+    assert compressed.audio_format == "mp3"
+    assert compressed.size_bytes <= 250 * 1024
+    assert compressed.get_sha256() == orig_sha
+
+    segments = await split_audio_for_target_limit(
+        big_wav, ffmpeg_path=ffmpeg, max_bytes=120 * 1024, max_duration_sec=15.0, output_format="mp3"
+    )
+    assert len(segments) >= 2
+    assert all(seg.audio_format == "mp3" and 0 < seg.size_bytes <= 120 * 1024 for seg in segments)

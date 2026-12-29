@@ -425,7 +425,7 @@ class HearVoiceConfig:
 
     # Audio & HTTP resilience
     stt_max_concurrency: int = 3
-    max_audio_mb: int = 20
+    max_audio_mb: int = 0
     timeout_sec: int = 120
     cep_transcribe_timeout_sec: int = 45
     retry_times: int = 2
@@ -652,10 +652,10 @@ class HearVoiceConfig:
                 notices=notices,
             ),
             max_audio_mb=_coerce_int(
-                src.get("max_audio_mb", 20),
-                20,
-                min_value=1,
-                max_value=200,
+                src.get("max_audio_mb", 0),
+                0,
+                min_value=0,
+                max_value=2048,
                 name="max_audio_mb",
                 notices=notices,
             ),

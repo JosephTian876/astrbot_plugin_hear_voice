@@ -14,8 +14,13 @@ import aiohttp
 from ._log import logger
 
 from .audio_resolver import (
+    DEEPSEEK_MAX_AUDIO_BYTES,
+    GEMINI_MAX_INLINE_BYTES,
+    WHISPER_MAX_UPLOAD_BYTES,
     ResolvedAudio,
+    compress_audio_for_target_limit,
     compress_wav_for_llm_upload,
+    split_audio_for_target_limit,
     transcode_audio_for_openai_input_audio,
     transcode_audio_to_wav_resolved,
 )
@@ -883,8 +888,74 @@ class HearVoiceEngine:
             raw_output, err_detail = await self._call_deepseek_client(
                 audio, endpoint=endpoint, ffmpeg_path=ffmpeg_path
             )
+            if (
+                not raw_output
+                and ffmpeg_path
+                and any(tok in (err_detail or "").lower() for tok in ("duration", "120s", "limit", "8 mib", "size"))
+            ):
+                segments = await split_audio_for_target_limit(
+                    audio,
+                    ffmpeg_path=ffmpeg_path,
+                    max_bytes=DEEPSEEK_MAX_AUDIO_BYTES,
+                    max_duration_sec=110.0,
+                    output_format="ogg",
+                    timeout_sec=self.cfg.timeout_sec,
+                )
+                if segments:
+                    logger.info(
+                        f"[HearVoice] DeepSeek ASR 超出单段限制，已自动切分为 {len(segments)} 段识别"
+                    )
+                    seg_texts: list[str] = []
+                    for seg in segments:
+                        seg_out, seg_err = await self._call_deepseek_client(
+                            seg, endpoint=endpoint, ffmpeg_path=ffmpeg_path
+                        )
+                        if seg_out:
+                            seg_texts.append(seg_out.strip())
+                        elif seg_err:
+                            err_detail = seg_err
+                    if seg_texts:
+                        raw_output = "\n".join(seg_texts)
+                        err_detail = ""
         elif endpoint.engine_kind == "openai_whisper":
-            raw_output, err_detail = await self._call_whisper_client(audio, endpoint=endpoint)
+            upload_audio = audio
+            if upload_audio.size_bytes > WHISPER_MAX_UPLOAD_BYTES and ffmpeg_path:
+                upload_audio = await compress_audio_for_target_limit(
+                    upload_audio,
+                    ffmpeg_path=ffmpeg_path,
+                    target_bytes=WHISPER_MAX_UPLOAD_BYTES,
+                    timeout_sec=self.cfg.timeout_sec,
+                )
+            if upload_audio.size_bytes > WHISPER_MAX_UPLOAD_BYTES and ffmpeg_path:
+                segments = await split_audio_for_target_limit(
+                    upload_audio,
+                    ffmpeg_path=ffmpeg_path,
+                    max_bytes=WHISPER_MAX_UPLOAD_BYTES,
+                    output_format="mp3",
+                    timeout_sec=self.cfg.timeout_sec,
+                )
+                if segments:
+                    logger.info(
+                        f"[HearVoice] Whisper 音频压缩后仍超限，已自动切分为 {len(segments)} 段识别"
+                    )
+                    seg_texts = []
+                    for seg in segments:
+                        seg_out, seg_err = await self._call_whisper_client(seg, endpoint=endpoint)
+                        if seg_out:
+                            seg_texts.append(seg_out.strip())
+                        elif seg_err:
+                            err_detail = seg_err
+                    raw_output = "\n".join(seg_texts)
+                    if raw_output:
+                        err_detail = ""
+                else:
+                    raw_output, err_detail = await self._call_whisper_client(
+                        upload_audio, endpoint=endpoint
+                    )
+            else:
+                raw_output, err_detail = await self._call_whisper_client(
+                    upload_audio, endpoint=endpoint
+                )
         else:
             instruction = build_stt_instruction(
                 output_mode,
@@ -892,6 +963,18 @@ class HearVoiceEngine:
                 user_text=user_text,
             )
             upload_audio = audio
+            if upload_audio.size_bytes > GEMINI_MAX_INLINE_BYTES and ffmpeg_path:
+                logger.info(
+                    f"[HearVoice] 音频体积 ({upload_audio.size_bytes} bytes) 超过单次上传目标 "
+                    f"({GEMINI_MAX_INLINE_BYTES} bytes)，自动调用 FFmpeg 轻量压缩"
+                )
+                upload_audio = await compress_audio_for_target_limit(
+                    upload_audio,
+                    ffmpeg_path=ffmpeg_path,
+                    target_bytes=GEMINI_MAX_INLINE_BYTES,
+                    timeout_sec=self.cfg.timeout_sec,
+                )
+
             if endpoint.api_format == "openai_compat" and (
                 (upload_audio.audio_format or "").strip().lower() not in ("wav", "mp3")
             ):
@@ -918,9 +1001,44 @@ class HearVoiceEngine:
                     timeout_sec=self.cfg.timeout_sec,
                 )
 
-            raw_output, err_detail = await self._call_gemini_client(
-                upload_audio, instruction=instruction, endpoint=endpoint
-            )
+            if upload_audio.size_bytes > GEMINI_MAX_INLINE_BYTES and ffmpeg_path:
+                segments = await split_audio_for_target_limit(
+                    upload_audio,
+                    ffmpeg_path=ffmpeg_path,
+                    max_bytes=GEMINI_MAX_INLINE_BYTES,
+                    output_format="mp3",
+                    timeout_sec=self.cfg.timeout_sec,
+                )
+                if segments:
+                    logger.info(
+                        f"[HearVoice] 音频轻量压缩后仍超单次接口上限，已自动分段转码为 {len(segments)} 段送给模型"
+                    )
+                    seg_instruction = build_stt_instruction(
+                        "simple",
+                        custom_instruction=custom_instruction,
+                        user_text=user_text,
+                    )
+                    seg_texts = []
+                    for seg in segments:
+                        seg_out, seg_err = await self._call_gemini_client(
+                            seg, instruction=seg_instruction, endpoint=endpoint
+                        )
+                        if seg_out:
+                            seg_texts.append(seg_out.strip())
+                        elif seg_err:
+                            err_detail = seg_err
+                    raw_output = "\n".join(seg_texts)
+                    if raw_output:
+                        effective_mode = "simple"
+                        err_detail = ""
+                else:
+                    raw_output, err_detail = await self._call_gemini_client(
+                        upload_audio, instruction=instruction, endpoint=endpoint
+                    )
+            else:
+                raw_output, err_detail = await self._call_gemini_client(
+                    upload_audio, instruction=instruction, endpoint=endpoint
+                )
             if not raw_output and ffmpeg_path:
                 is_already_wav = (
                     (upload_audio.audio_format or "").strip().lower() == "wav"

@@ -629,3 +629,126 @@ async def test_gemini_400_wav_retry_still_fails_then_falls_back_to_deepseek_and_
     assert len([c for c in sess.calls if "generateContent" in c["url"]]) == 1
     assert len([c for c in sess.calls if "/v1/tools/asr" in c["url"]]) == 1
     await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_engine_auto_compresses_and_segments_oversized_audio_across_backends():
+    from unittest.mock import AsyncMock
+
+    from tests.conftest import make_mp3_bytes
+
+    ctx = FakeContext(
+        {
+            "gemini": FakeChatProvider(
+                provider_id="gemini",
+                provider_type="googlegenai_chat_completion",
+                api_base="https://generativelanguage.googleapis.com",
+                api_key="test-gemini-key",
+                model="gemini-2.5-flash",
+            ),
+            "deepseek": FakeChatProvider(
+                provider_id="deepseek",
+                provider_type="openai_chat_completion",
+                api_base="https://api.deepseek.com/v1",
+                api_key="test-ds-key",
+                model="deepseek-flash",
+                provider_source_id="deepseek",
+            ),
+        }
+    )
+    small_mp3 = make_mp3_bytes()
+    small_resolved = ResolvedAudio(
+        base64_data=base64.b64encode(small_mp3).decode("ascii"),
+        mime_type="audio/mpeg",
+        audio_format="mp3",
+        size_bytes=len(small_mp3),
+        raw_bytes=small_mp3,
+    )
+    huge_resolved = ResolvedAudio(
+        base64_data="AAAA",
+        mime_type="audio/mpeg",
+        audio_format="mp3",
+        size_bytes=22 * 1024 * 1024,
+        raw_bytes=small_mp3,
+    )
+
+    # 1) Gemini oversized audio auto-compresses to fit inline budget -> 1 request succeeds
+    cfg_gem = HearVoiceConfig.from_mapping(
+        {"provider_id": "gemini", "enable_fallback": False, "output_mode": "simple"}
+    )
+    eng_gem = HearVoiceEngine(ctx, cfg_gem)
+    sess_gem = _MultiRouteMockSession(
+        lambda _c: _MockResp(200, {"candidates": [{"content": {"parts": [{"text": "压缩后听清了"}]}}]})
+    )
+    eng_gem._transport._session = sess_gem
+    with patch(
+        "hear_voice.engine.compress_audio_for_target_limit",
+        AsyncMock(return_value=small_resolved),
+    ) as mock_comp:
+        res, status = await eng_gem.transcribe_audio(huge_resolved, ffmpeg_path="/usr/bin/ffmpeg")
+    assert status == "ok" and res is not None and res.transcript == "压缩后听清了"
+    assert mock_comp.await_count == 1
+    assert len(sess_gem.calls) == 1
+
+    # 2) If still over target after compression, auto-splits into segments and stitches transcripts
+    seg_replies = iter(["第一段台词", "第二段台词"])
+    sess_seg = _MultiRouteMockSession(
+        lambda _c: _MockResp(
+            200, {"candidates": [{"content": {"parts": [{"text": next(seg_replies)}]}}]}
+        )
+    )
+    eng_gem._transport._session = sess_seg
+    with (
+        patch("hear_voice.engine.compress_audio_for_target_limit", AsyncMock(return_value=huge_resolved)),
+        patch(
+            "hear_voice.engine.split_audio_for_target_limit",
+            AsyncMock(return_value=[small_resolved, small_resolved]),
+        ) as mock_split,
+    ):
+        res_seg, status_seg = await eng_gem.transcribe_audio(
+            huge_resolved, ffmpeg_path="/usr/bin/ffmpeg", use_cache=False
+        )
+    assert status_seg == "ok" and res_seg is not None
+    assert res_seg.transcript == "第一段台词\n第二段台词"
+    assert mock_split.await_count == 1
+    assert len(sess_seg.calls) == 2
+    await eng_gem.close()
+
+    # 3) DeepSeek ASR >120s auto-segments and stitches transcripts
+    cfg_ds = HearVoiceConfig.from_mapping({"provider_id": "deepseek", "enable_fallback": False})
+    eng_ds = HearVoiceEngine(ctx, cfg_ds)
+    long_wav = make_wav_bytes(duration_ms=100, sample_rate=16000)
+    ds_seg = ResolvedAudio(
+        base64_data=base64.b64encode(long_wav).decode("ascii"),
+        mime_type="audio/wav",
+        audio_format="wav",
+        size_bytes=len(long_wav),
+        raw_bytes=long_wav,
+    )
+    ds_replies = iter(["前半句", "后半句"])
+    sess_ds = _MultiRouteMockSession(
+        lambda _c: _MockResp(200, {"request_id": "r", "text": next(ds_replies), "duration_ms": 100})
+    )
+    eng_ds._transport._session = sess_ds
+    ds_calls = 0
+
+    async def _fake_ds_call(audio, *, endpoint, ffmpeg_path):
+        nonlocal ds_calls
+        ds_calls += 1
+        if ds_calls == 1:
+            return "", "duration 180.0s > 120s limit"
+        return next(ds_replies), ""
+
+    with (
+        patch.object(eng_ds, "_call_deepseek_client", side_effect=_fake_ds_call),
+        patch(
+            "hear_voice.engine.split_audio_for_target_limit",
+            AsyncMock(return_value=[ds_seg, ds_seg]),
+        ),
+    ):
+        res_ds, status_ds = await eng_ds.transcribe_audio(
+            ds_seg, ffmpeg_path="/usr/bin/ffmpeg", use_cache=False
+        )
+    assert status_ds == "ok" and res_ds is not None
+    assert res_ds.transcript == "前半句\n后半句"
+    await eng_ds.close()

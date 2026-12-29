@@ -28,13 +28,14 @@ def test_defaults_are_safe_and_pass_is_default_failure_policy():
     assert cfg.register_stt_provider is False
     assert cfg.stt_provider_id == "hear_voice_stt"
     assert cfg.stt_max_concurrency == 3
+    assert cfg.max_audio_mb == 0
 
 
 def test_numeric_and_enum_coercion_with_notices():
     cfg, notices = HearVoiceConfig.from_mapping_detailed(
         {
             "stt_max_concurrency": 99,
-            "max_audio_mb": 0,
+            "max_audio_mb": -5,
             "group_voice_reply_probability": -0.5,
             "provider_engine": "bad_engine",
             "fallback_engine": "unknown_fb",
@@ -47,7 +48,7 @@ def test_numeric_and_enum_coercion_with_notices():
         }
     )
     assert cfg.stt_max_concurrency == 10
-    assert cfg.max_audio_mb == 1
+    assert cfg.max_audio_mb == 0
     assert cfg.group_voice_reply_probability == 0.0
     assert cfg.provider_engine == "auto"
     assert cfg.fallback_engine == "auto"
