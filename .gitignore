@@ -13,3 +13,13 @@ build/
 Thumbs.db
 hvstt_*
 *.tmp
+*.log
+*.orig
+*.bak
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+*_SUMMARY.md
+REPORT.md

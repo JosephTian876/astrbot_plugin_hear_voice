@@ -1,0 +1,29 @@
+name: "🐛 Bug 反馈"
+description: 反馈语音转写、主备引擎切换、音频转码或引用语音解析中的异常问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎反馈！贴日志或配置前请顺手打码真实 API Key、代理凭据、本机路径与私人语音内容；如涉及安全漏洞可走 `SECURITY.md` 里的私密上报通道。
+  - type: textarea
+    id: description
+    attributes:
+      label: 遇到了什么问题？
+      placeholder: 简单说说现象和预期结果即可
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤（选填）
+      placeholder: 例如用了哪个引擎、发送了什么格式的语音或音频文件
+  - type: input
+    id: environment
+    attributes:
+      label: 环境版本（选填）
+      placeholder: "例如：hear_voice v0.5.0 / AstrBot v4.x / NapCat / Windows 11"
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志或报错（选填）
+      render: text

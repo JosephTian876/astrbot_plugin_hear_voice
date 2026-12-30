@@ -5,11 +5,22 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
+    name: Hygiene, Archive & Tests (py${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.12", "3.13"]
 
@@ -20,6 +31,37 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: "pip"
+
+      - name: Check whitespace & tracked privacy
+        run: |
+          git diff --check
+          python scripts/check_tracked_privacy.py --selftest
+          python scripts/check_tracked_privacy.py
+
+      - name: Verify release archive size (<= 16 MiB) & export-ignore hygiene
+        run: |
+          git archive --format=zip HEAD -o "$RUNNER_TEMP/hear_voice.zip"
+          python - "$RUNNER_TEMP/hear_voice.zip" <<'PY'
+          import pathlib, sys, zipfile
+
+          archive = pathlib.Path(sys.argv[1])
+          limit = 16 * 1024 * 1024
+          size = archive.stat().st_size
+          assert archive.is_file() and size <= limit, f"Archive exceeds 16 MiB: {size} > {limit}"
+          with zipfile.ZipFile(archive) as zf:
+              names = set(zf.namelist())
+              required = {"main.py", "metadata.yaml", "_conf_schema.json", "LICENSE", "logo.png"}
+              missing = required - names
+              assert not missing, f"Archive missing required files: {sorted(missing)}"
+              forbidden = [
+                  n for n in names
+                  if n.startswith(("tests/", ".github/", "scripts/"))
+                  or n == "docs/architecture.png"
+              ]
+              assert not forbidden, f"Archive leaked excluded files: {forbidden}"
+          print(f"Release archive OK: {size} bytes ({size / 1048576:.2f} MiB <= 16.00 MiB, {len(names)} files)")
+          PY
 
       - name: Install dependencies
         run: |
