@@ -980,8 +980,8 @@ async def test_config_route_supports_host_override_and_standalone_fallback(monke
 
 
 @pytest.mark.asyncio
-async def test_r1_p0_cep_bridge_max_audio_mb_zero_status_label_and_webm_fallback():
-    """P0 #1: Default max_audio_mb=0 displays '音频不限(自动转码)' (not 0MB) and keeps .webm fallback alive."""
+async def test_cep_bridge_max_audio_mb_zero_status_label_and_webm_fallback():
+    """Default max_audio_mb=0 displays '音频不限(自动转码)' (not 0MB) and keeps .webm fallback alive."""
     import base64
     from dataclasses import replace
     from unittest.mock import patch

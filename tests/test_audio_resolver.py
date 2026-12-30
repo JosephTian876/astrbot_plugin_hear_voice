@@ -537,8 +537,8 @@ async def test_max_audio_mb_zero_allows_over_20mb_and_real_ffmpeg_compress_and_s
 
 
 @pytest.mark.asyncio
-async def test_r1_p0_p1_audio_resolver_limits_lazy_b64_cancel_kill_probe_and_seg_cleanup(tmp_path):
-    """P0 #2/#3 + P1 #4/#5 + P2 #6:
+async def test_audio_resolver_limits_lazy_b64_cancel_kill_probe_and_seg_cleanup(tmp_path):
+    """Audio resolver size caps, lazy Base64, subprocess cancel cleanup, probe, and split guards:
     1) GEMINI_MAX_INLINE_BYTES leaves headroom below 20 MB SI after Base64; WHISPER < 25 MB SI.
     2) encode_audio_bytes enforces UNLIMITED_AUDIO_SAFETY_BYTES and defers base64 for oversized audio.
     3) CancelledError during FFmpeg transcode/split kills & reaps subprocess immediately.
@@ -552,12 +552,12 @@ async def test_r1_p0_p1_audio_resolver_limits_lazy_b64_cancel_kill_probe_and_seg
         split_audio_for_target_limit,
     )
 
-    # 1) P0 #3: Base64 + JSON headroom below 20,000,000 bytes (20 MB SI); Whisper < 25,000,000 bytes
+    # 1) Base64 + JSON headroom below 20,000,000 bytes (20 MB SI); Whisper < 25,000,000 bytes
     b64_gemini_bytes = ((GEMINI_MAX_INLINE_BYTES + 2) // 3) * 4
     assert b64_gemini_bytes + 500_000 <= 20_000_000
     assert WHISPER_MAX_UPLOAD_BYTES < 25_000_000
 
-    # 2) P2 #6: UNLIMITED_AUDIO_SAFETY_BYTES hard cap + lazy Base64 above GEMINI_MAX_INLINE_BYTES
+    # 2) UNLIMITED_AUDIO_SAFETY_BYTES hard cap + lazy Base64 above GEMINI_MAX_INLINE_BYTES
     cfg_unlim = HearVoiceConfig.from_mapping({"max_audio_mb": 0})
     with patch("hear_voice.audio_resolver.UNLIMITED_AUDIO_SAFETY_BYTES", 1024):
         too_huge = make_mp3_bytes() + (b"\x00" * 2048)
@@ -570,7 +570,7 @@ async def test_r1_p0_p1_audio_resolver_limits_lazy_b64_cancel_kill_probe_and_seg
     assert res_lazy.get_bytes() == over_inline
     assert base64.b64decode(res_lazy.get_base64()) == over_inline
 
-    # 3) P1 #5: CancelledError kills and reaps FFmpeg subprocess in both _run_ffmpeg_transcode and split
+    # 3) CancelledError kills and reaps FFmpeg subprocess in both _run_ffmpeg_transcode and split
     class _CancelProc:
         def __init__(self) -> None:
             self.returncode = None
@@ -610,7 +610,7 @@ async def test_r1_p0_p1_audio_resolver_limits_lazy_b64_cancel_kill_probe_and_seg
             )
     assert cproc2.killed is True and cproc2.waited is True
 
-    # 4) P1 #5: cleanup_temp_files removes hvstt_seg_* directories
+    # 4) cleanup_temp_files removes hvstt_seg_* directories
     seg_dir = tmp_path / "hvstt_seg_orphan123"
     seg_dir.mkdir()
     (seg_dir / "seg_00000.mp3").write_bytes(b"123")
@@ -622,7 +622,7 @@ async def test_r1_p0_p1_audio_resolver_limits_lazy_b64_cancel_kill_probe_and_seg
     assert not seg_dir.exists()
     assert unrelated_dir.exists()
 
-    # 5) P0 #2: prepare_audio_for_deepseek skips full WAV transcode when lightweight probe detects >120s
+    # 5) prepare_audio_for_deepseek skips full WAV transcode when lightweight probe detects >120s
     long_mp3_blob = make_mp3_bytes() + (b"\x00" * (140 * 1024))
     long_mp3_audio = ResolvedAudio(
         base64_data="",
@@ -641,7 +641,7 @@ async def test_r1_p0_p1_audio_resolver_limits_lazy_b64_cancel_kill_probe_and_seg
     assert mock_probe.await_count == 1
     assert mock_trans.await_count == 0
 
-    # 6) P1 #4: split_audio_for_target_limit detects truncation and aborts if segment still oversized
+    # 6) split_audio_for_target_limit detects truncation and aborts if segment still oversized
     class _SegProc:
         returncode = 0
 
@@ -694,8 +694,8 @@ async def test_r1_p0_p1_audio_resolver_limits_lazy_b64_cancel_kill_probe_and_seg
 
 
 @pytest.mark.asyncio
-async def test_r2_p2_ffprobe_guard_nonfinite_duration_and_smart_bitrate_skip():
-    """P2-2 + P2-3:
+async def test_ffprobe_guard_nonfinite_duration_and_smart_bitrate_skip():
+    """ffprobe path guard, non-finite duration filtering, and smart bitrate skip:
     1) `_find_ffprobe_for_ffmpeg("")` returns `""` (never invokes system PATH ffprobe when ffmpeg disabled).
     2) `probe_audio_duration_sec` rejects `inf`/`nan` cleanly.
     3) `compress_audio_for_target_limit` skips all 3 full-file transcodes when duration cannot fit 16kbps,

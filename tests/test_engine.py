@@ -755,8 +755,8 @@ async def test_engine_auto_compresses_and_segments_oversized_audio_across_backen
 
 
 @pytest.mark.asyncio
-async def test_r1_p0_p1_deepseek_429_no_split_partial_no_cache_whisper_and_gemini_400_wav_guard(tmp_path):
-    """P0 #2 + P1 #4 + P3 #7:
+async def test_deepseek_429_no_split_partial_no_cache_whisper_and_gemini_400_wav_guard(tmp_path):
+    """DeepSeek 429 failover, partial cache guard, Whisper segmentation, and Gemini 400-WAV cap:
     1) DeepSeek HTTP 429 / rate limit / quota limit NEVER triggers FFmpeg segmentation; fails over immediately.
     2) Partial segment failure NEVER writes to TranscriptCache and prefers complete fallback channel.
     3) Truncated segmentation NEVER writes to TranscriptCache.
@@ -805,7 +805,7 @@ async def test_r1_p0_p1_deepseek_429_no_split_partial_no_cache_whisper_and_gemin
         }
     )
 
-    # 1) P0 #2: DeepSeek HTTP 429 / rate_limit / quota limit MUST NOT trigger split_audio_for_target_limit
+    # 1) DeepSeek HTTP 429 / rate_limit / quota limit MUST NOT trigger split_audio_for_target_limit
     for throttle_err in (
         "http_429: rate_limit_exceeded",
         "Rate limit reached for requests",
@@ -839,7 +839,7 @@ async def test_r1_p0_p1_deepseek_429_no_split_partial_no_cache_whisper_and_gemin
         assert mock_split_429.await_count == 0
         await eng_429.close()
 
-    # 2) P1 #4: Partial segmented failure NEVER caches into SQLite and prefers complete fallback!
+    # 2) Partial segmented failure NEVER caches into SQLite and prefers complete fallback!
     cfg_partial = HearVoiceConfig.from_mapping(
         {
             "provider_id": "deepseek",
@@ -927,7 +927,7 @@ async def test_r1_p0_p1_deepseek_429_no_split_partial_no_cache_whisper_and_gemin
     assert stats_trunc["total_entries"] == 0
     await eng_trunc.close()
 
-    # 3) P3 #7: OpenAIWhisperClient compresses and segments oversized audio cleanly
+    # 3) OpenAIWhisperClient compresses and segments oversized audio cleanly
     cfg_wh = HearVoiceConfig.from_mapping({"provider_id": "whisper", "enable_fallback": False})
     eng_wh = HearVoiceEngine(ctx, cfg_wh)
     huge_wh_audio = ResolvedAudio(
@@ -956,7 +956,7 @@ async def test_r1_p0_p1_deepseek_429_no_split_partial_no_cache_whisper_and_gemin
     assert res_wh.engine_used == "openai_whisper"
     await eng_wh.close()
 
-    # 4) P1 #4: Gemini 400-WAV retry skipped after segmentation AND guarded against oversized WAV!
+    # 4) Gemini 400-WAV retry skipped after segmentation AND guarded against oversized WAV!
     cfg_gem = HearVoiceConfig.from_mapping(
         {"provider_id": "gemini", "enable_fallback": False, "output_mode": "simple"}
     )
@@ -1004,8 +1004,8 @@ async def test_r1_p0_p1_deepseek_429_no_split_partial_no_cache_whisper_and_gemin
 
 
 @pytest.mark.asyncio
-async def test_r2_p1_oversized_upload_gate_no_oom_p2_fallback_status_and_p3_segment_early_abort(tmp_path):
-    """P1-1 + P2-1 + P2-3 + P3-1:
+async def test_oversized_upload_gate_no_oom_fallback_status_and_segment_early_abort(tmp_path):
+    """Oversized upload pre-gates, partial fallback status, compact OGG compression, and fatal segment early abort:
     1) Without FFmpeg OR when split returns [], Gemini & Whisper refuse oversized audio BEFORE calling
        HTTP client or `get_base64()` (zero Base64 OOM, zero 400-WAV fallback on huge files!).
     2) `transcribe_audio` with `primary=None` returns `(res, "ok")` consistently on `is_partial=True`.
@@ -1130,7 +1130,7 @@ async def test_r2_p1_oversized_upload_gate_no_oom_p2_fallback_status_and_p3_segm
     assert mock_wh2.await_count == 0
     await eng_wh.close()
 
-    # 2) P2-1: primary is None + fallback returns partial -> status == "ok" and never cached!
+    # 2) primary is None + fallback returns partial -> status == "ok" and never cached!
     eng_fbonly = HearVoiceEngine(
         ctx,
         HearVoiceConfig.from_mapping(
@@ -1152,7 +1152,7 @@ async def test_r2_p1_oversized_upload_gate_no_oom_p2_fallback_status_and_p3_segm
     assert eng_fbonly.cache.stats()["total_entries"] == 0
     await eng_fbonly.close()
 
-    # 3) P2-3: Compact .ogg (<=13 MiB) converted to >13 MiB MP3 for openai_compat compresses before splitting!
+    # 3) Compact .ogg (<=13 MiB) converted to >13 MiB MP3 for openai_compat compresses before splitting!
     eng_oai = HearVoiceEngine(
         ctx,
         HearVoiceConfig.from_mapping(
@@ -1187,7 +1187,7 @@ async def test_r2_p1_oversized_upload_gate_no_oom_p2_fallback_status_and_p3_segm
     assert mock_nosplit.await_count == 0
     await eng_oai.close()
 
-    # 4) P3-1: Fatal 429/401 on segment 2 aborts remaining segments immediately (no 10-call storm!)
+    # 4) Fatal 429/401 on segment 2 aborts remaining segments immediately (no 10-call storm!)
     eng_abort = HearVoiceEngine(
         ctx,
         HearVoiceConfig.from_mapping({"provider_id": "deepseek", "enable_fallback": False}),
