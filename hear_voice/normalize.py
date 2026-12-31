@@ -12,6 +12,12 @@ DEFAULT_TRANSCRIPT_PREFIX = "[语音消息]: "
 DEFAULT_QUOTED_TRANSCRIPT_PREFIX = "[引用语音消息]: "
 
 _SILENT_MARKERS = ("【用户未说话】", "[用户未说话]", "用户未说话")
+# Simple-mode silence detection requires the marker to be followed by a
+# separator or end-of-text, so real transcripts that merely *start* with the
+# phrase (e.g. "用户未说话了，他在自言自语") are no longer misclassified.
+_SILENT_SIMPLE_RE = re.compile(
+    r"^(?:【\s*用户未说话\s*】|\[\s*用户未说话\s*\]|用户未说话)(?:[，。,.!!??;;\s]|$)"
+)
 _EMOTION_PLACEHOLDERS = frozenset(
     {
         "",
@@ -191,7 +197,7 @@ def parse_rich_output(raw_text: str, *, output_mode: str = "rich") -> RichSTTRes
         return RichSTTResult(raw_text="", transcript="")
 
     if output_mode == "simple":
-        is_silent = any(raw == m or raw.startswith(m) for m in _SILENT_MARKERS)
+        is_silent = bool(_SILENT_SIMPLE_RE.match(raw))
         return RichSTTResult(raw_text=raw, transcript=raw, is_silent=is_silent)
 
     transcript = _extract_field(raw, ("原话转写", "转写"))
