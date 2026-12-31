@@ -354,8 +354,16 @@ def _file_uri_to_local_path(uri: str) -> str:
     return os.path.normpath(decoded)
 
 
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+
 def is_private_or_reserved_ip(ip_str: str) -> bool:
-    """Return True if IP is private, loopback, link-local, multicast, reserved, or unspecified."""
+    """Return True if IP is private, loopback, link-local, multicast, reserved, or unspecified.
+
+    CGNAT (100.64.0.0/10) is checked explicitly: ``ipaddress.is_private`` does
+    NOT cover it on Python <= 3.12, yet CGNAT space is carrier/enterprise NAT
+    and must be rejected by the SSRF guard exactly like RFC1918 ranges.
+    """
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
@@ -369,6 +377,7 @@ def is_private_or_reserved_ip(ip_str: str) -> bool:
         or ip.is_reserved
         or ip.is_multicast
         or ip.is_unspecified
+        or (ip.version == 4 and ip in _CGNAT_NETWORK)
     )
 
 
@@ -1573,7 +1582,16 @@ async def download_remote_audio_bytes(
 
 
 async def download_trusted_loopback_url(url: str, cfg: HearVoiceConfig) -> tuple[bytes | None, str]:
-    """Download a NapCat loopback callback URL returned directly by get_record/get_file."""
+    """Download a NapCat callback URL returned directly by get_record/get_file.
+
+    Hard SSRF floor (unconditional): the target must resolve exclusively to
+    loopback / private / link-local addresses — public IPs are rejected no
+    matter how ``block_private_network`` is configured. With
+    ``block_private_network=True`` the stricter legacy policy is preserved
+    (loopback only, and only when ``allow_napcat_local_record_url`` is set).
+    Resolved IPs are pinned for the download so a trusted hostname cannot be
+    rebound to a public address between validation and connect.
+    """
     parsed = urlparse(url)
     if parsed.scheme.lower() not in ("http", "https"):
         return None, ""
@@ -1581,14 +1599,46 @@ async def download_trusted_loopback_url(url: str, cfg: HearVoiceConfig) -> tuple
     if not host:
         return None, ""
 
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+
+    pinned_ips: list[str] | None
     if cfg.block_private_network:
         if not is_loopback_host(host) or not cfg.allow_napcat_local_record_url:
             return None, ""
+        # Loopback targets resolve to 127.0.0.1/::1 by the OS; no rebinding surface.
+        pinned_ips = None
+    else:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        if literal_ip is not None:
+            resolved = [str(literal_ip)]
+        else:
+            try:
+                resolved = await resolve_host_ips(host, port)
+            except Exception:
+                return None, ""
+        if not resolved:
+            return None, ""
+        # Unconditional floor: every resolved address must be non-public.
+        if any(not is_private_or_reserved_ip(ip) for ip in resolved):
+            return None, ""
+        pinned_ips = resolved
 
     max_bytes = effective_max_audio_bytes(cfg)
     timeout = aiohttp.ClientTimeout(total=cfg.timeout_sec)
+    resolver: StaticResolver | None = None
     try:
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as sess:
+        if pinned_ips is not None:
+            resolver = StaticResolver({host: pinned_ips})
+            connector = aiohttp.TCPConnector(resolver=resolver, ssl=cfg.verify_ssl, limit=2)
+            session_cm = aiohttp.ClientSession(
+                timeout=timeout, connector=connector, trust_env=False
+            )
+        else:
+            session_cm = aiohttp.ClientSession(timeout=timeout, trust_env=False)
+        async with session_cm as sess:
             async with sess.get(url, allow_redirects=False) as resp:
                 if resp.status != 200:
                     return None, ""
@@ -1599,6 +1649,9 @@ async def download_trusted_loopback_url(url: str, cfg: HearVoiceConfig) -> tuple
                 return data, suffix
     except Exception:
         return None, ""
+    finally:
+        if resolver is not None:
+            await resolver.close()
 
 
 def _decode_inline_base64_ref(ref: str, max_bytes: int | None) -> tuple[bytes | None, str]:
