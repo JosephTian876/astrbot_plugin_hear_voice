@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import time
 import wave
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
@@ -354,14 +355,50 @@ def _file_uri_to_local_path(uri: str) -> str:
     return os.path.normpath(decoded)
 
 
+#: Explicit IPv4 restricted-network table. Do NOT rely on ``ipaddress.is_private``:
+#: its segment list changes between Python versions (e.g. CGNAT 100.64.0.0/10 was
+#: added only in Python 3.13). The SSRF boundary must stay identical across
+#: runtimes, so all blocked segments are enumerated here explicitly.
+_BLOCKED_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = tuple(
+    ipaddress.IPv4Network(cidr)
+    for cidr in (
+        "0.0.0.0/8",        # this network
+        "10.0.0.0/8",       # RFC1918
+        "100.64.0.0/10",    # CGNAT (carrier-grade NAT)
+        "127.0.0.0/8",      # loopback
+        "169.254.0.0/16",   # link-local / cloud metadata
+        "172.16.0.0/12",    # RFC1918
+        "192.0.0.0/24",     # IETF protocol assignments
+        "192.0.2.0/24",     # TEST-NET-1
+        "192.168.0.0/16",   # RFC1918
+        "198.18.0.0/15",    # benchmark / Clash Fake-IP
+        "198.51.100.0/24",  # TEST-NET-2
+        "203.0.113.0/24",   # TEST-NET-3
+        "240.0.0.0/4",      # reserved
+    )
+)
+
+
 def is_private_or_reserved_ip(ip_str: str) -> bool:
-    """Return True if IP is private, loopback, link-local, multicast, reserved, or unspecified."""
+    """Return True if IP is private, loopback, link-local, multicast, reserved, or unspecified.
+
+    IPv4 coverage comes from the explicit ``_BLOCKED_IPV4_NETWORKS`` table so the
+    SSRF boundary is identical on every Python version. IPv6 keeps the stdlib
+    attribute checks, whose semantics (ULA / link-local / loopback) are stable
+    across versions.
+    """
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
     if getattr(ip, "ipv4_mapped", None) is not None:
         return is_private_or_reserved_ip(str(ip.ipv4_mapped))
+    if ip.version == 4:
+        return bool(
+            ip.is_multicast
+            or ip.is_unspecified
+            or any(ip in network for network in _BLOCKED_IPV4_NETWORKS)
+        )
     return bool(
         ip.is_private
         or ip.is_loopback
@@ -1505,31 +1542,41 @@ async def _read_bounded_response_bytes(
     return bytes(buf)
 
 
-async def _download_remote_audio_with_status(
+HopPolicy = Callable[[str], Awaitable[tuple[str, list[str] | None] | None]]
+
+
+async def _download_pinned_with_policy(
     url: str,
     cfg: HearVoiceConfig,
     *,
-    trusted_platform_url: bool = False,
+    hop_policy: HopPolicy,
 ) -> tuple[bytes | None, str, int | None, bool]:
-    """Download remote HTTP(S) audio safely, returning ``(data, suffix, status, blocked_by_guard)``."""
+    """全文件唯一的下载实现:逐跳策略校验 → 钉 IP 建连 → 有界读取 → 重定向循环。
+
+    ``hop_policy(url)`` 返回该跳的 ``(host, pinned_ips)``,返回 ``None`` 表示拒绝
+    (``blocked_by_guard=True``)。``pinned_ips=None`` 表示该跳目标由系统解析
+    (仅回环地址,无 rebinding 风险);否则把已校验 IP 钉进 :class:`StaticResolver`,
+    使校验与建连共用同一次 DNS 解析结果。
+    """
     max_bytes = effective_max_audio_bytes(cfg)
     current_url = url
-
     for _hop in range(_MAX_REDIRECT_HOPS + 1):
-        safe, target = await prepare_remote_target(
-            current_url, cfg, trusted_platform_url=trusted_platform_url
-        )
-        if not safe or not target:
+        target = await hop_policy(current_url)
+        if target is None:
             return None, "", None, True
+        host, pinned_ips = target
 
-        host = target["host"]
-        ips = target["ips"]
-        resolver = StaticResolver({host: ips})
-        connector = aiohttp.TCPConnector(resolver=resolver, ssl=cfg.verify_ssl, limit=4)
         timeout = aiohttp.ClientTimeout(total=cfg.timeout_sec)
-
+        resolver = StaticResolver({host: pinned_ips}) if pinned_ips is not None else None
         try:
-            async with aiohttp.ClientSession(timeout=timeout, connector=connector, trust_env=False) as sess:
+            if resolver is not None:
+                connector = aiohttp.TCPConnector(resolver=resolver, ssl=cfg.verify_ssl, limit=4)
+                session_cm = aiohttp.ClientSession(
+                    timeout=timeout, connector=connector, trust_env=False
+                )
+            else:
+                session_cm = aiohttp.ClientSession(timeout=timeout, trust_env=False)
+            async with session_cm as sess:
                 async with sess.get(
                     current_url,
                     allow_redirects=False,
@@ -1552,9 +1599,29 @@ async def _download_remote_audio_with_status(
         except Exception:
             return None, "", None, False
         finally:
-            await resolver.close()
+            if resolver is not None:
+                await resolver.close()
 
     return None, "", None, False
+
+
+async def _download_remote_audio_with_status(
+    url: str,
+    cfg: HearVoiceConfig,
+    *,
+    trusted_platform_url: bool = False,
+) -> tuple[bytes | None, str, int | None, bool]:
+    """Download remote HTTP(S) audio safely, returning ``(data, suffix, status, blocked_by_guard)``."""
+
+    async def _policy(current_url: str) -> tuple[str, list[str] | None] | None:
+        safe, target = await prepare_remote_target(
+            current_url, cfg, trusted_platform_url=trusted_platform_url
+        )
+        if not safe or not target:
+            return None
+        return target["host"], target["ips"]
+
+    return await _download_pinned_with_policy(url, cfg, hop_policy=_policy)
 
 
 async def download_remote_audio_bytes(
@@ -1573,32 +1640,54 @@ async def download_remote_audio_bytes(
 
 
 async def download_trusted_loopback_url(url: str, cfg: HearVoiceConfig) -> tuple[bytes | None, str]:
-    """Download a NapCat loopback callback URL returned directly by get_record/get_file."""
-    parsed = urlparse(url)
-    if parsed.scheme.lower() not in ("http", "https"):
-        return None, ""
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        return None, ""
+    """Download a NapCat callback URL returned directly by get_record/get_file.
 
-    if cfg.block_private_network:
-        if not is_loopback_host(host) or not cfg.allow_napcat_local_record_url:
-            return None, ""
+    Hard SSRF floor (unconditional, per hop): the target must resolve
+    exclusively to loopback / private / link-local addresses — public IPs are
+    rejected no matter how ``block_private_network`` is configured. With
+    ``block_private_network=True`` the stricter legacy policy is preserved
+    (loopback only, and only when ``allow_napcat_local_record_url`` is set).
+    Uses the same shared pinned download pipeline as remote audio, so
+    validation and connection share one DNS answer (no rebinding window).
+    """
 
-    max_bytes = effective_max_audio_bytes(cfg)
-    timeout = aiohttp.ClientTimeout(total=cfg.timeout_sec)
-    try:
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as sess:
-            async with sess.get(url, allow_redirects=False) as resp:
-                if resp.status != 200:
-                    return None, ""
-                data = await _read_bounded_response_bytes(resp, max_bytes)
-                if not data:
-                    return None, ""
-                suffix = os.path.splitext(unquote(parsed.path))[1]
-                return data, suffix
-    except Exception:
+    async def _policy(current_url: str) -> tuple[str, list[str] | None] | None:
+        parsed = urlparse(current_url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            return None
+
+        if cfg.block_private_network:
+            if not is_loopback_host(host) or not cfg.allow_napcat_local_record_url:
+                return None
+            # 回环目标由系统解析到 127.0.0.1/::1,无 rebinding 面。
+            return host, None
+
+        try:
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            literal_ip = None
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        if literal_ip is not None:
+            resolved = [str(literal_ip)]
+        else:
+            try:
+                resolved = await resolve_host_ips(host, port)
+            except Exception:
+                return None
+        if not resolved:
+            return None
+        # 无条件底线:解析出的每个地址都必须是非公网。
+        if any(not is_private_or_reserved_ip(ip) for ip in resolved):
+            return None
+        return host, resolved
+
+    data, suffix, _, _ = await _download_pinned_with_policy(url, cfg, hop_policy=_policy)
+    if not data:
         return None, ""
+    return data, suffix
 
 
 def _decode_inline_base64_ref(ref: str, max_bytes: int | None) -> tuple[bytes | None, str]:
